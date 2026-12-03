@@ -105,5 +105,42 @@ While a single optimized instance already achieves **106k+ RPS** on `/health`, *
      - Externalize `SessionStore` (Redis Hashes) + `socManager` room fan-out (Redis Pub/Sub) with async worker batch inserts into MySQL for fully stateless WS nodes.
 5. **Tuning Environment Variables:**
    - `DB_DRIVER=mysql`, `DB_MAX_OPEN_CONNS=200`, `DB_MAX_IDLE_CONNS=100`, `DB_LOG_LEVEL=error`
-   - `ROOM_PERSIST_INTERVAL_MS=500` (controls async room state checkpoint interval)
+   - `ROOM_PERSIST_INTERVAL_MS=500` (adaptive `>= 5s` for mega-rooms `> 1,000` participants; set `ROOM_PERSIST_ENABLED=false` when offloading checkpoints to Redis)
    - `VERBOSE_LOGS=false` (default; set `true` only when debugging per-frame WS activity)
+
+---
+
+## 5. Mega-Scale Benchmarks & Fleet Sizing: 10,000 Simultaneous Quizzes × 5,000–10,000 Participants (50M–100M Users)
+
+Running **10,000 simultaneous quizzes × 5,000–10,000 participants = 50,000,000 to 100,000,000 concurrent connections**. While TCP socket and RAM physics prevent any single OS kernel from holding 50M–100M WebSockets on one machine, both core scaling axes (**10k active rooms** and **10k participants in one room**) were hardened and stress-tested directly on this codebase, alongside a **2,020 concurrent live TCP WebSocket** multi-room benchmark to measure real per-socket memory overhead.
+
+### A. Mega-Scale Hardening Applied (`socManager`, `utils`, `sockets`, `api/teacher.go`)
+
+1. **64-Shard `socManager.Manager` & 4,096-Stripe `SessionStore`:** Eliminated the single global room-registry mutex and session-map mutex across 10,000 concurrent rooms (`64` room shards × `64` user shards = `4,096` independent lock stripes).
+2. **Mega-Room Host Throttling & Bounded `students_update`:** Added atomic `HasConnectedHosts()`, lock-free `AllowHostFeedUpdate(50)` (`50 updates/s` cap when `> 500` students connected), zero-work skip when no host is listening, and capped `students_update` payloads (`<= 500` entries + exact `connected_count` / `submitted_count` / `violation_count`).
+3. **Bounded `end_quiz_event` WS Broadcast:** Capped live WS finalization broadcasts at the **Top 50** summary entries (`ExtraInfoJson` stripped) + `total_participants` count, preventing multi-hundred-gigabyte broadcast amplification across 10,000 participants.
+4. **Parallel Grading & Batched `ON CONFLICT` Upsert (`FinalizeQuiz`):** Replaced `20,000` serial SQL queries per 10k-participant room with `GOMAXPROCS` parallel grading workers followed by `CreateInBatches(..., 500)` upserts inside one DB transaction.
+5. **Pre-Aggregated Results Cache & Paginated `GET /quiz/{id}/results`:** Added 64-shard `quizResultsCache` (`30s` TTL) storing pre-aggregated `question_stats`, compact summary leaderboard, and `RawExtraByUser` bytes for O(1) lazy single-user review decoding + `?limit=&offset=` pagination (`200` default page size, preserving caller rank visibility).
+6. **Memory-Lean WebSockets & Lock-Free Persist Trigger:** Reduced pooled WS buffers (`1 KB`) and per-student send queue (`64`), added `Room.Dirty` atomic deduplication + `5s` adaptive persistence cadence for rooms `> 1,000` clients (`ROOM_PERSIST_ENABLED=false` toggle).
+
+### B. Measured Mega-Scale Test & Live Benchmark Output
+
+| Verification | Workload | Measured Result | Memory / DB Metric | Errors |
+|---|---|---|---|---:|
+| `TestScale10kSimultaneousRooms` (`-race`) | `10,000` rooms created (`16` workers) + `200,000` answers (`64` workers) | Rooms in **15ms**; Writes in **133ms** (**1,504,809 writes/s**) | Live `HeapAlloc` delta: **63.13 MB** | **0** |
+| `TestScaleMegaRoom10kParticipantsFinalizeAndResults` (`-race`) | `10,000` students × `10` Qs (`100,000` answers) finalize + `1,280` `/results` reads (`64` workers) | Recorded in **32ms**; Finalized in **13.426s** (`-race`); Results storm **1,101.9 req/s** | `10,000` `event_results` persisted; WS broadcast capped at `50` | **0** |
+| Live Multi-Room WS (`-mode multi-room -rooms 20 -ws-students 100 -ws-answers 20`) | `20` simultaneous rooms × `100` student WSs + `20` host WSs (`2,020` live TCP sockets), `40,000` answers | **40,000** `answer_ack`s in **307ms** (**130,204.9 msg/s**, `p50=139.7ms`, `p99=275.5ms`) | Idle RSS: **21.1 MB** (`21096 kB`); Post-burst RSS: **80.8 MB** (`80832 kB`, ~**29.6 KB/socket** settled); Peak `VmHWM`: **226.6 MB** (`226552 kB`) | **0** |
+| Post-Quiz Thundering Herd (`-mode results-storm -ws-students 500 -concurrency 256`) | `500` finalized participants hammered by `256` HTTP workers for `5s` | **49,190 reqs** -> **9,786.3 req/s** (`p50=7.157ms`, `p99=239.128ms`) | Served directly from `quizResultsCache` | **0** |
+| 256-Concurrency Regression Check (`-mode all -ws-students 200 -ws-answers 25`) | Full suite regression check | `/health`: **106,818.8 req/s**, `/user/profile`: **86,806.5 req/s**, `/quiz/join`: **5,956.9 req/s**, `/quiz/{id}`: **70,026.3 req/s**, `WS`: **145,882.9 msg/s**, `Mixed`: **68,520.9 req/s** | `200/200` graded | **0** |
+
+### C. Distributed Fleet Architecture for 50M–100M Concurrent Users
+
+To run **10,000 rooms × 5,000–10,000 students = 50M–100M concurrent participants** in production:
+
+| Tier | Bottleneck / Requirement | Target Sizing for 100M Concurrent Users |
+|---|---|---|
+| **Edge / L4 Load Balancer** | 100M long-lived TCP connections exceed any single kernel FD/port table | Anycast BGP + ECMP L4 load balancers (Maglev/DPDK/NLB) hashing on `channel_code` so each room is pinned to a Gateway node |
+| **WebSocket Gateway Tier** | Settled ~`30 KB/conn` Go memory + ~`32–64 KB/conn` kernel socket buffers (~`80–150 KB/conn` peak safe budget); Gorilla WS ~`200k` sockets per `64 GB` node | **~500 Gateway nodes** (`200k` WS/node = `20` rooms × `10k` students each; **~250 nodes** for `50M` users). Even if all 100M users answer once every 10s (`10M msg/s` cluster-wide), each gateway handles ~`20k msg/s` — under 16% of the measured **130k–145k msg/s** single-node ceiling. Switching to event-driven `epoll`/`gobwas/ws` cuts idle RAM ~3× (~`150–250` nodes). |
+| **Auth / Lobby Join Tier** | `POST /login` (`bcrypt` CPU) + `POST /quiz/join` burst | Pre-issue JWTs before exam start and stagger room entry over `5–15 min` (`100M / 600s ≈ 167k joins/s` -> ~`30–40` stateless join/auth API nodes). |
+| **Ephemeral Checkpoint Tier** | `10,000` rooms × `10k` answers = multi-MB blobs if written to SQLite/MySQL | Set `ROOM_PERSIST_ENABLED=false` on Gateways and stream per-answer checkpoints incrementally into a **64–128 shard Redis Cluster** (`HSET`). |
+| **Async Grading & Sharded DB** | Simultaneous end-of-quiz writes (`100M` `EventResult` inserts) | Emit `quiz.finalize` jobs onto **Kafka / NATS JetStream** consumed by stateless grading workers writing batched `ON CONFLICT` inserts into **sharded MySQL / Vitess / TiDB** partitioned by `quiz_event_id`. Serve CDN-cached top-200 leaderboard pages alongside paginated API `/quiz/{id}/results?limit=200`. |

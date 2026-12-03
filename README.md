@@ -27,6 +27,7 @@ backend/
 ├── go.mod / go.sum
 ├── main.go             # Go ServeMux router, CORS middleware, /health, RestoreActiveRoomsFromDB, HTTP server
 ├── main_test.go        # Auth/OTP, RBAC, pause/resume, grading, question bank, recovery & race tests
+├── scale_test.go       # 10k simultaneous rooms & 10k-participant mega-room race/scale tests
 ├── api/
 │   ├── admin.go        # Admin overview, live room telemetry, user inspector & audit log handlers
 │   ├── api.go          # Auth, OTP, profile, audit logging & Admin CRUD handlers
@@ -115,5 +116,9 @@ See [SCALING.md](SCALING.md) for the full optimization audit, measured Before vs
 Run the built-in Go HTTP + WebSocket load generator against a running local server:
 
 ```bash
+# Single-room stress test (256 HTTP workers + 500 concurrent WS students)
 go run ./cmd/loadtest -target http://127.0.0.1:18080 -mode all -concurrency 256 -duration 10s -ws-students 500 -ws-answers 50
+
+# Multi-room live WebSocket storm (e.g. 20 simultaneous rooms x 100 students = 2,020 WS)
+go run ./cmd/loadtest -target http://127.0.0.1:18080 -mode multi-room -rooms 20 -ws-students 100 -ws-answers 20
 ```

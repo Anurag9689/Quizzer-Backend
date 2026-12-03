@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,13 +22,15 @@ const (
 )
 
 var (
-	secretKeyValue  atomic.Value
-	verboseLogsFlag atomic.Bool
+	secretKeyValue     atomic.Value
+	verboseLogsFlag    atomic.Bool
+	roomPersistEnabled atomic.Bool
 
 	userShards     [numCacheShards]userCacheShard
 	tokenShards    [numCacheShards]tokenCacheShard
 	quizIDShards   [numCacheShards]quizIDCacheShard
 	quizCodeShards [numCacheShards]quizCodeCacheShard
+	resultsShards  [numCacheShards]resultsCacheShard
 )
 
 type cachedUserEntry struct {
@@ -72,6 +75,26 @@ type quizCodeCacheShard struct {
 	items map[string]CachedQuizData
 }
 
+type CachedQuizResults struct {
+	QuizEvent           models.QuizEvent
+	Settings            QuizSettings
+	TotalParticipants   int
+	AverageScore        float64
+	HighestScore        int
+	TotalPossiblePoints int
+	QuestionStats       json.RawMessage
+	QuestionMeta        map[int]map[string]any
+	SummaryLeaderboard  []LeaderboardEntry
+	RankIdxByUser       map[uint]int
+	RawExtraByUser      map[uint][]byte
+	expiresAt           int64
+}
+
+type resultsCacheShard struct {
+	mu    sync.RWMutex
+	items map[uint]CachedQuizResults
+}
+
 func init() {
 	initCacheMaps()
 	RefreshEnvCache()
@@ -85,6 +108,7 @@ func initCacheMaps() {
 		tokenShards[i].tokens = make(map[string]cachedTokenEntry)
 		quizIDShards[i].items = make(map[uint]CachedQuizData)
 		quizCodeShards[i].items = make(map[string]CachedQuizData)
+		resultsShards[i].items = make(map[uint]CachedQuizResults)
 	}
 }
 
@@ -94,6 +118,12 @@ func RefreshEnvCache() {
 	verbose := strings.EqualFold(strings.TrimSpace(os.Getenv("VERBOSE_LOGS")), "true")
 	verboseLogsFlag.Store(verbose)
 	socManager.SetVerboseLogging(verbose)
+	persist := !strings.EqualFold(strings.TrimSpace(os.Getenv("ROOM_PERSIST_ENABLED")), "false")
+	roomPersistEnabled.Store(persist)
+}
+
+func RoomPersistEnabled() bool {
+	return roomPersistEnabled.Load()
 }
 
 func GetSecretKeyBytes() []byte {
@@ -133,6 +163,10 @@ func ResetCaches() {
 		quizCodeShards[i].mu.Lock()
 		quizCodeShards[i].items = make(map[string]CachedQuizData)
 		quizCodeShards[i].mu.Unlock()
+
+		resultsShards[i].mu.Lock()
+		resultsShards[i].items = make(map[uint]CachedQuizResults)
+		resultsShards[i].mu.Unlock()
 	}
 	models.ClearQuizFileCache()
 	RefreshEnvCache()
@@ -348,5 +382,251 @@ func InvalidateQuizCache(quizID uint, channelCode string) {
 		codeShard.mu.Lock()
 		delete(codeShard.items, code)
 		codeShard.mu.Unlock()
+	}
+}
+
+func InvalidateResultsCache(quizEventID uint) {
+	if quizEventID == 0 {
+		return
+	}
+	rs := &resultsShards[quizEventID&(numCacheShards-1)]
+	rs.mu.Lock()
+	delete(rs.items, quizEventID)
+	rs.mu.Unlock()
+}
+
+func GetCachedQuizResults(quizEventID uint) (*CachedQuizResults, int, error) {
+	now := time.Now().UnixNano()
+	rs := &resultsShards[quizEventID&(numCacheShards-1)]
+	rs.mu.RLock()
+	entry, ok := rs.items[quizEventID]
+	rs.mu.RUnlock()
+	if ok && now < entry.expiresAt {
+		return &entry, http.StatusOK, nil
+	}
+
+	built, status, err := buildCachedQuizResults(quizEventID)
+	if err != nil {
+		return nil, status, err
+	}
+
+	rs.mu.Lock()
+	rs.items[quizEventID] = built
+	rs.mu.Unlock()
+	return &built, http.StatusOK, nil
+}
+
+func buildCachedQuizResults(quizEventID uint) (CachedQuizResults, int, error) {
+	var quizEvent models.QuizEvent
+	if err := db.DB.First(&quizEvent, quizEventID).Error; err != nil {
+		return CachedQuizResults{}, http.StatusNotFound, err
+	}
+
+	var results []models.EventResult
+	if err := db.DB.Preload("User").Preload("User.UserDetails").
+		Where("quiz_event_id = ?", quizEventID).
+		Order("exp_score DESC, updated_at ASC").
+		Find(&results).Error; err != nil {
+		return CachedQuizResults{}, http.StatusInternalServerError, err
+	}
+
+	summaryLeaderboard := make([]LeaderboardEntry, 0, len(results))
+	rankIdxByUser := make(map[uint]int, len(results))
+	rawExtraByUser := make(map[uint][]byte, len(results))
+
+	var totalScore, highestScore int
+	questionStats := make(map[int]map[string]any)
+	timeSums := make(map[int]float64)
+	timeCounts := make(map[int]int)
+
+	for idx, res := range results {
+		email := ""
+		fullName := ""
+		if res.User != nil {
+			email = res.User.Email
+			if res.User.UserDetails.FullName != "" {
+				fullName = res.User.UserDetails.FullName
+			} else {
+				fullName = res.User.Email
+			}
+		}
+
+		totalScore += res.ExpScore
+		if res.ExpScore > highestScore {
+			highestScore = res.ExpScore
+		}
+
+		var summaryExtra map[string]any
+		if res.ExtraInfoJson != nil && len(*res.ExtraInfoJson) > 0 {
+			rawCopy := make([]byte, len(*res.ExtraInfoJson))
+			copy(rawCopy, *res.ExtraInfoJson)
+			rawExtraByUser[res.UserID] = rawCopy
+
+			var fullExtra struct {
+				CorrectCount        int `json:"correct_count"`
+				WrongCount          int `json:"wrong_count"`
+				TotalQuestions      int `json:"total_questions"`
+				IntegrityViolations int `json:"integrity_violations"`
+				QuestionBreakdown   []struct {
+					QuestionID    int     `json:"question_id"`
+					Text          string  `json:"text"`
+					Type          string  `json:"type"`
+					Correct       bool    `json:"correct"`
+					Unanswered    bool    `json:"unanswered"`
+					StudentAnswer any     `json:"student_answer"`
+					TimeTakenSec  float64 `json:"time_taken_sec"`
+				} `json:"question_breakdown"`
+			}
+			if json.Unmarshal(rawCopy, &fullExtra) == nil {
+				summaryExtra = map[string]any{
+					"correct_count":        fullExtra.CorrectCount,
+					"wrong_count":          fullExtra.WrongCount,
+					"total_questions":      fullExtra.TotalQuestions,
+					"integrity_violations": fullExtra.IntegrityViolations,
+				}
+				for _, item := range fullExtra.QuestionBreakdown {
+					qID := item.QuestionID
+					stat, exists := questionStats[qID]
+					if !exists {
+						stat = map[string]any{
+							"question_id":         qID,
+							"text":                item.Text,
+							"type":                item.Type,
+							"correct":             0,
+							"attempts":            0,
+							"option_distribution": make(map[string]int),
+						}
+						questionStats[qID] = stat
+					}
+					stat["attempts"] = stat["attempts"].(int) + 1
+					if item.Correct {
+						stat["correct"] = stat["correct"].(int) + 1
+					}
+					if item.TimeTakenSec > 0 {
+						timeSums[qID] += item.TimeTakenSec
+						timeCounts[qID]++
+					}
+					dist := stat["option_distribution"].(map[string]int)
+					if item.Unanswered {
+						dist["Unanswered"]++
+					} else if item.StudentAnswer != nil {
+						switch v := item.StudentAnswer.(type) {
+						case []any:
+							for _, ch := range v {
+								label := strings.TrimSpace(toStringSimple(ch))
+								if label != "" {
+									dist[label]++
+								}
+							}
+						case string:
+							label := strings.TrimSpace(v)
+							if label != "" {
+								dist[label]++
+							}
+						default:
+							dist[toStringSimple(v)]++
+						}
+					}
+				}
+			}
+		}
+
+		rankIdxByUser[res.UserID] = idx
+		summaryLeaderboard = append(summaryLeaderboard, LeaderboardEntry{
+			Rank:          idx + 1,
+			UserID:        res.UserID,
+			Email:         email,
+			FullName:      fullName,
+			ExpScore:      res.ExpScore,
+			ExtraInfoJson: summaryExtra,
+		})
+	}
+
+	for qID, stat := range questionStats {
+		att := stat["attempts"].(int)
+		corr := stat["correct"].(int)
+		diff := 0.0
+		if att > 0 {
+			diff = float64((corr*1000)/att) / 1000.0
+			if att > 0 {
+				diff = float64(int((float64(corr)/float64(att))*1000+0.5)) / 1000.0
+			}
+		}
+		avgT := 0.0
+		if cnt := timeCounts[qID]; cnt > 0 {
+			avgT = float64(int((timeSums[qID]/float64(cnt))*100+0.5)) / 100.0
+		}
+		stat["difficulty_index"] = diff
+		stat["avg_time_sec"] = avgT
+	}
+
+	avgScore := 0.0
+	if len(results) > 0 {
+		avgScore = float64(totalScore) / float64(len(results))
+	}
+
+	qStatsBytes, err := json.Marshal(questionStats)
+	if err != nil {
+		qStatsBytes = []byte("{}")
+	}
+
+	var totalPossiblePoints int
+	settings := DefaultQuizSettings()
+	questionMeta := make(map[int]map[string]any)
+	if quizJson, jsonErr := quizEvent.GetQuizJsonFileMap(); jsonErr == nil {
+		settings = ExtractQuizSettings(quizJson)
+		if qs, ok := quizJson["questions"].([]any); ok {
+			for idx, q := range qs {
+				if qm, ok := q.(map[string]any); ok {
+					if pts, ok := qm["points"].(float64); ok {
+						totalPossiblePoints += int(pts)
+					}
+					qID := idx + 1
+					if idVal, ok := qm["id"].(float64); ok && idVal > 0 {
+						qID = int(idVal)
+					}
+					questionMeta[qID] = qm
+				}
+			}
+		}
+	}
+
+	return CachedQuizResults{
+		QuizEvent:           quizEvent,
+		Settings:            settings,
+		TotalParticipants:   len(results),
+		AverageScore:        avgScore,
+		HighestScore:        highestScore,
+		TotalPossiblePoints: totalPossiblePoints,
+		QuestionStats:       json.RawMessage(qStatsBytes),
+		QuestionMeta:        questionMeta,
+		SummaryLeaderboard:  summaryLeaderboard,
+		RankIdxByUser:       rankIdxByUser,
+		RawExtraByUser:      rawExtraByUser,
+		expiresAt:           time.Now().Add(defaultCacheTTL).UnixNano(),
+	}, http.StatusOK, nil
+}
+
+func toStringSimple(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case float64:
+		if x == float64(int64(x)) {
+			return strconv.FormatInt(int64(x), 10)
+		}
+		return strconv.FormatFloat(x, 'g', -1, 64)
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	default:
+		b, _ := json.Marshal(v)
+		return string(b)
 	}
 }

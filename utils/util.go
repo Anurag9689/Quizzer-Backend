@@ -11,10 +11,12 @@ import (
 	"net/smtp"
 	"os"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"OnlineQuizSystem/db"
@@ -25,6 +27,7 @@ import (
 	"github.com/microcosm-cc/bluemonday"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type QuizSettings struct {
@@ -451,39 +454,49 @@ func newQuizSession() *QuizSession {
 	return qs
 }
 
-type SessionStore struct {
+const numSessionRoomShards = 64
+
+type sessionRoomShard struct {
 	mu       sync.RWMutex
 	sessions map[uint]*QuizSession
 }
 
+type SessionStore struct {
+	shards [numSessionRoomShards]sessionRoomShard
+}
+
 func NewSessionStore() *SessionStore {
-	return &SessionStore{
-		sessions: make(map[uint]*QuizSession),
+	s := &SessionStore{}
+	for i := 0; i < numSessionRoomShards; i++ {
+		s.shards[i].sessions = make(map[uint]*QuizSession)
 	}
+	return s
 }
 
 func (s *SessionStore) getOrCreateSession(quizEventID uint) *QuizSession {
-	s.mu.RLock()
-	session, exists := s.sessions[quizEventID]
-	s.mu.RUnlock()
+	rs := &s.shards[quizEventID&(numSessionRoomShards-1)]
+	rs.mu.RLock()
+	session, exists := rs.sessions[quizEventID]
+	rs.mu.RUnlock()
 	if exists && session != nil {
 		return session
 	}
 
-	s.mu.Lock()
-	session, exists = s.sessions[quizEventID]
+	rs.mu.Lock()
+	session, exists = rs.sessions[quizEventID]
 	if !exists || session == nil {
 		session = newQuizSession()
-		s.sessions[quizEventID] = session
+		rs.sessions[quizEventID] = session
 	}
-	s.mu.Unlock()
+	rs.mu.Unlock()
 	return session
 }
 
 func (s *SessionStore) getSession(quizEventID uint) (*QuizSession, bool) {
-	s.mu.RLock()
-	session, exists := s.sessions[quizEventID]
-	s.mu.RUnlock()
+	rs := &s.shards[quizEventID&(numSessionRoomShards-1)]
+	rs.mu.RLock()
+	session, exists := rs.sessions[quizEventID]
+	rs.mu.RUnlock()
 	return session, exists && session != nil
 }
 
@@ -527,12 +540,13 @@ func (s *SessionStore) RecordAnswerAndList(quizEventID uint, userID uint, ans Qu
 }
 
 func (s *SessionStore) PopSession(quizEventID uint) map[uint]map[int]QuizAnswer {
-	s.mu.Lock()
-	session, exists := s.sessions[quizEventID]
+	rs := &s.shards[quizEventID&(numSessionRoomShards-1)]
+	rs.mu.Lock()
+	session, exists := rs.sessions[quizEventID]
 	if exists {
-		delete(s.sessions, quizEventID)
+		delete(rs.sessions, quizEventID)
 	}
-	s.mu.Unlock()
+	rs.mu.Unlock()
 
 	if !exists || session == nil {
 		return map[uint]map[int]QuizAnswer{}
@@ -607,9 +621,10 @@ func (s *SessionStore) RestoreSession(quizEventID uint, answersByUser map[uint]m
 		}
 		sh.answers[uid] = inner
 	}
-	s.mu.Lock()
-	s.sessions[quizEventID] = session
-	s.mu.Unlock()
+	rs := &s.shards[quizEventID&(numSessionRoomShards-1)]
+	rs.mu.Lock()
+	rs.sessions[quizEventID] = session
+	rs.mu.Unlock()
 }
 
 func isEmptyQuizAnswerValue(val any) bool {
@@ -629,12 +644,19 @@ func isEmptyQuizAnswerValue(val any) bool {
 }
 
 func (s *SessionStore) GetAnsweredQuestionIDs(quizEventID uint) map[uint][]int {
+	return s.GetAnsweredQuestionIDsLimited(quizEventID, 0)
+}
+
+func (s *SessionStore) GetAnsweredQuestionIDsLimited(quizEventID uint, maxUsers int) map[uint][]int {
 	session, exists := s.getSession(quizEventID)
 	out := make(map[uint][]int)
 	if !exists {
 		return out
 	}
 	for i := 0; i < numSessionShards; i++ {
+		if maxUsers > 0 && len(out) >= maxUsers {
+			break
+		}
 		sh := &session.shards[i]
 		sh.mu.RLock()
 		for uid, ansMap := range sh.answers {
@@ -646,6 +668,9 @@ func (s *SessionStore) GetAnsweredQuestionIDs(quizEventID uint) map[uint][]int {
 			}
 			sort.Ints(qids)
 			out[uid] = qids
+			if maxUsers > 0 && len(out) >= maxUsers {
+				break
+			}
 		}
 		sh.mu.RUnlock()
 	}
@@ -653,9 +678,12 @@ func (s *SessionStore) GetAnsweredQuestionIDs(quizEventID uint) map[uint][]int {
 }
 
 func (s *SessionStore) ClearAll() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.sessions = make(map[uint]*QuizSession)
+	for i := 0; i < numSessionRoomShards; i++ {
+		rs := &s.shards[i]
+		rs.mu.Lock()
+		rs.sessions = make(map[uint]*QuizSession)
+		rs.mu.Unlock()
+	}
 }
 
 type LeaderboardEntry struct {
@@ -700,10 +728,12 @@ func PrepareEndQuiz(quizEvent models.QuizEvent, store *SessionStore) ([]Leaderbo
 		"room_state_json": nil,
 	}).Error; err != nil {
 		InvalidateQuizCache(quizEvent.ID, channelCode)
+		InvalidateResultsCache(quizEvent.ID)
 		return leaderboard, err
 	}
 
 	InvalidateQuizCache(quizEvent.ID, channelCode)
+	InvalidateResultsCache(quizEvent.ID)
 	return leaderboard, nil
 }
 
@@ -752,7 +782,7 @@ func FinalizeQuiz(quizEventID uint, channelCode string, store *SessionStore) ([]
 		answersByUser = store.PopSession(quizEventID)
 	}
 
-	allStudentIDs := make(map[uint]bool)
+	allStudentIDs := make(map[uint]bool, len(answersByUser)+len(participantIDs))
 	for uid := range answersByUser {
 		if uid != quizEvent.UserID {
 			allStudentIDs[uid] = true
@@ -764,43 +794,122 @@ func FinalizeQuiz(quizEventID uint, channelCode string, store *SessionStore) ([]
 		}
 	}
 
-	for uid := range allStudentIDs {
-		ansMap := answersByUser[uid]
-		if ansMap == nil {
-			ansMap = map[int]QuizAnswer{}
+	if len(allStudentIDs) > 0 {
+		uids := make([]uint, 0, len(allStudentIDs))
+		for uid := range allStudentIDs {
+			uids = append(uids, uid)
 		}
-		score, analytics := CalculateResults(ansMap, quizData)
-		analytics["integrity_violations"] = violationsMap[uid]
-		analyticsBytes, _ := json.Marshal(analytics)
-		analyticsJson := datatypes.JSON(analyticsBytes)
 
-		var existing models.EventResult
-		findErr := db.DB.Unscoped().Where("user_id = ? AND quiz_event_id = ?", uid, quizEventID).First(&existing).Error
-		if findErr == nil {
-			updates := map[string]any{
-				"exp_score":       score,
-				"extra_info_json": &analyticsJson,
-				"deleted_at":      nil,
-			}
-			if err := db.DB.Unscoped().Model(&existing).Updates(updates).Error; err != nil {
-				log.Printf("Error updating EventResult for user %d: %v", uid, err)
-			}
-		} else if errors.Is(findErr, gorm.ErrRecordNotFound) {
-			result := models.EventResult{
-				UserID:        uid,
-				QuizEventID:   quizEventID,
-				ExpScore:      score,
-				ExtraInfoJson: &analyticsJson,
-			}
-			if err := db.DB.Create(&result).Error; err != nil {
-				log.Printf("Error creating EventResult for user %d: %v", uid, err)
-			}
-		} else {
-			log.Printf("Error querying EventResult for user %d: %v", uid, findErr)
+		resultsBatch := make([]models.EventResult, len(uids))
+		workers := runtime.GOMAXPROCS(0)
+		if workers < 1 {
+			workers = 1
+		}
+		if len(uids) < 64 {
+			workers = 1
+		} else if workers > len(uids) {
+			workers = len(uids)
+		}
+
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(uids) {
+						return
+					}
+					uid := uids[i]
+					ansMap := answersByUser[uid]
+					if ansMap == nil {
+						ansMap = map[int]QuizAnswer{}
+					}
+					score, analytics := CalculateResults(ansMap, quizData)
+					analytics["integrity_violations"] = violationsMap[uid]
+					analyticsBytes, _ := json.Marshal(analytics)
+					analyticsJson := datatypes.JSON(analyticsBytes)
+					resultsBatch[i] = models.EventResult{
+						UserID:        uid,
+						QuizEventID:   quizEventID,
+						ExpScore:      score,
+						ExtraInfoJson: &analyticsJson,
+					}
+				}
+			}()
+		}
+		wg.Wait()
+
+		if txErr := db.DB.Transaction(func(tx *gorm.DB) error {
+			return tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "user_id"}, {Name: "quiz_event_id"}},
+				DoUpdates: clause.AssignmentColumns([]string{"exp_score", "extra_info_json", "deleted_at", "updated_at"}),
+			}).CreateInBatches(resultsBatch, 500).Error
+		}); txErr != nil {
+			log.Printf("Error batch saving EventResults for quiz %d: %v", quizEventID, txErr)
 		}
 	}
 
-	return BuildLeaderboard(quizEventID)
+	InvalidateResultsCache(quizEventID)
+	return BuildCompactLeaderboard(quizEventID, 200)
+}
+
+func BuildCompactLeaderboard(quizEventID uint, limit int) ([]LeaderboardEntry, error) {
+	query := db.DB.Preload("User").Preload("User.UserDetails").
+		Where("quiz_event_id = ?", quizEventID).
+		Order("exp_score DESC, updated_at ASC")
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+
+	var results []models.EventResult
+	if err := query.Find(&results).Error; err != nil {
+		return nil, err
+	}
+
+	leaderboard := make([]LeaderboardEntry, 0, len(results))
+	for idx, res := range results {
+		email := ""
+		fullName := ""
+		if res.User != nil {
+			email = res.User.Email
+			if res.User.UserDetails.FullName != "" {
+				fullName = res.User.UserDetails.FullName
+			} else {
+				fullName = res.User.Email
+			}
+		}
+
+		var summaryExtra map[string]any
+		if res.ExtraInfoJson != nil && len(*res.ExtraInfoJson) > 0 {
+			var counts struct {
+				CorrectCount        int `json:"correct_count"`
+				WrongCount          int `json:"wrong_count"`
+				TotalQuestions      int `json:"total_questions"`
+				IntegrityViolations int `json:"integrity_violations"`
+			}
+			if json.Unmarshal(*res.ExtraInfoJson, &counts) == nil {
+				summaryExtra = map[string]any{
+					"correct_count":        counts.CorrectCount,
+					"wrong_count":          counts.WrongCount,
+					"total_questions":      counts.TotalQuestions,
+					"integrity_violations": counts.IntegrityViolations,
+				}
+			}
+		}
+
+		leaderboard = append(leaderboard, LeaderboardEntry{
+			Rank:          idx + 1,
+			UserID:        res.UserID,
+			Email:         email,
+			FullName:      fullName,
+			ExpScore:      res.ExpScore,
+			ExtraInfoJson: summaryExtra,
+		})
+	}
+	return leaderboard, nil
 }
 
 func BuildLeaderboard(quizEventID uint) ([]LeaderboardEntry, error) {

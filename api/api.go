@@ -1008,6 +1008,7 @@ func CreateEventResultHandler(w http.ResponseWriter, r *http.Request) {
 		utils.WriteError(w, http.StatusBadRequest, "Failed to create EventResult: "+err.Error())
 		return
 	}
+	utils.InvalidateResultsCache(eventResult.QuizEventID)
 
 	utils.WriteJSON(w, http.StatusCreated, eventResult)
 }
@@ -1103,6 +1104,10 @@ func UpdateEventResultPatchHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var updatedER models.EventResult
+	if db.DB.Unscoped().Select("quiz_event_id").First(&updatedER, id).Error == nil {
+		utils.InvalidateResultsCache(updatedER.QuizEventID)
+	}
 
 	utils.RecordAudit(adminUser, "event_result.update", "event_result", uint(id), nil)
 	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "EventResult updated successfully"})
@@ -1120,9 +1125,15 @@ func SoftDeleteEventResultHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var existing models.EventResult
+	_ = db.DB.Select("quiz_event_id").First(&existing, id).Error
+
 	if err := db.DB.Delete(&models.EventResult{}, id).Error; err != nil {
 		utils.WriteError(w, http.StatusInternalServerError, "Failed to delete EventResult")
 		return
+	}
+	if existing.QuizEventID > 0 {
+		utils.InvalidateResultsCache(existing.QuizEventID)
 	}
 
 	utils.RecordAudit(adminUser, "event_result.delete", "event_result", uint(id), nil)

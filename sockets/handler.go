@@ -23,8 +23,8 @@ import (
 var (
 	wsWritePool = &sync.Pool{}
 	upgrader    = websocket.Upgrader{
-		ReadBufferSize:  4096,
-		WriteBufferSize: 4096,
+		ReadBufferSize:  1024,
+		WriteBufferSize: 1024,
 		WriteBufferPool: wsWritePool,
 		CheckOrigin:     func(r *http.Request) bool { return true },
 	}
@@ -83,18 +83,29 @@ func getRoomPersistInterval() time.Duration {
 
 func ClearPendingPersist(quizEventID uint) {
 	dirtyMu.Lock()
+	if r, ok := dirtyRooms[quizEventID]; ok && r != nil {
+		r.Dirty.Store(false)
+	}
 	delete(dirtyRooms, quizEventID)
 	dirtyMu.Unlock()
 }
 
 func SchedulePersistRoomState(quizEventID uint, room *socManager.Room) {
-	if db.DB == nil || room == nil || quizEventID == 0 || room.Ended.Load() {
+	if !utils.RoomPersistEnabled() || db.DB == nil || room == nil || quizEventID == 0 || room.Ended.Load() {
 		return
 	}
+	if !room.Dirty.CompareAndSwap(false, true) {
+		return
+	}
+	interval := getRoomPersistInterval()
+	if room.ConnectedClientCount() > 1000 && interval < 5*time.Second {
+		interval = 5 * time.Second
+	}
+
 	dirtyMu.Lock()
 	dirtyRooms[quizEventID] = room
 	if persistTimer == nil {
-		persistTimer = time.AfterFunc(getRoomPersistInterval(), FlushPendingPersists)
+		persistTimer = time.AfterFunc(interval, FlushPendingPersists)
 	}
 	dirtyMu.Unlock()
 }
@@ -132,6 +143,9 @@ func PersistRoomState(quizEventID uint, room *socManager.Room) {
 	delete(dirtyRooms, quizEventID)
 	dirtyMu.Unlock()
 
+	if room != nil {
+		room.Dirty.Store(false)
+	}
 	if db.DB == nil || room == nil || quizEventID == 0 || room.Ended.Load() {
 		return
 	}
@@ -217,12 +231,28 @@ func FinalizeAndBroadcastEnd(quizEvent models.QuizEvent, room *socManager.Room) 
 	}
 
 	if room != nil {
+		wsLimit := 50
+		if len(leaderboard) < wsLimit {
+			wsLimit = len(leaderboard)
+		}
+		wsLeaderboard := make([]utils.LeaderboardEntry, wsLimit)
+		for i := 0; i < wsLimit; i++ {
+			entry := leaderboard[i]
+			entry.ExtraInfoJson = nil
+			wsLeaderboard[i] = entry
+		}
+		totalPart := len(leaderboard)
+		if pCount := len(room.GetParticipantIDs()); pCount > totalPart {
+			totalPart = pCount
+		}
+
 		room.BroadcastAll(map[string]any{
 			"type": MsgTypeEndQuiz,
 			"payload": map[string]any{
-				"results":     true,
-				"quiz_id":     quizEvent.ID,
-				"leaderboard": leaderboard,
+				"results":            true,
+				"quiz_id":            quizEvent.ID,
+				"total_participants": totalPart,
+				"leaderboard":        wsLeaderboard,
 			},
 		})
 		channelCode := room.ID
@@ -235,17 +265,22 @@ func FinalizeAndBroadcastEnd(quizEvent models.QuizEvent, room *socManager.Room) 
 }
 
 func scheduleStudentsUpdate(room *socManager.Room) {
-	if room == nil || room.Ended.Load() {
+	if room == nil || room.Ended.Load() || !room.HasConnectedHosts() {
 		return
 	}
-	if room.ConnectedClientCount() <= 10 {
+	cnt := room.ConnectedClientCount()
+	if cnt <= 10 {
 		pushStudentsUpdate(room)
 		return
+	}
+	delay := 100 * time.Millisecond
+	if cnt > 500 {
+		delay = 1000 * time.Millisecond
 	}
 	code := room.ID
 	studentUpdMu.Lock()
 	if _, pending := pendingStudentUpds[code]; !pending {
-		pendingStudentUpds[code] = time.AfterFunc(100*time.Millisecond, func() {
+		pendingStudentUpds[code] = time.AfterFunc(delay, func() {
 			studentUpdMu.Lock()
 			delete(pendingStudentUpds, code)
 			studentUpdMu.Unlock()
@@ -262,10 +297,10 @@ func PushStudentsUpdate(room *socManager.Room) {
 }
 
 func pushStudentsUpdate(room *socManager.Room) {
-	if room == nil {
+	if room == nil || !room.HasConnectedHosts() {
 		return
 	}
-	infos := room.GetConnectedStudentsInfo()
+	infos, totalConnected := room.GetConnectedStudentsInfoLimited(500)
 	students := make([]map[string]any, 0, len(infos))
 	joinedMap := make(map[uint]map[string]any, len(infos))
 
@@ -280,13 +315,18 @@ func pushStudentsUpdate(room *socManager.Room) {
 		joinedMap[info.ID] = entry
 	}
 
+	submittedIDs := room.GetSubmittedIDs()
+	violations := room.GetViolations()
 	room.SendToTeacher(map[string]any{
 		"type":            MsgTypeStudentsUpd,
 		"students":        students,
 		"JoinedStudents":  joinedMap,
-		"submitted_ids":   room.GetSubmittedIDs(),
-		"violations":      room.GetViolations(),
-		"answered_matrix": sessionStore.GetAnsweredQuestionIDs(room.QuizEventID),
+		"connected_count": totalConnected,
+		"submitted_count": len(submittedIDs),
+		"violation_count": len(violations),
+		"submitted_ids":   submittedIDs,
+		"violations":      violations,
+		"answered_matrix": sessionStore.GetAnsweredQuestionIDsLimited(room.QuizEventID, 500),
 	})
 }
 
@@ -596,12 +636,14 @@ func handleAnswerSubmission(room *socManager.Room, client *socManager.Client, pa
 		"timestamp":      answer.Timestamp,
 	})
 
-	room.SendToTeacher(map[string]any{
-		"type":                  MsgTypeAnswerUpdate,
-		"user_id":               client.UserID,
-		"question_id":           answer.QuestionID,
-		"answered_count":        answeredCount,
-		"answered_question_ids": answeredIDs,
-		"timestamp":             answer.Timestamp,
-	})
+	if room.HasConnectedHosts() && room.AllowHostFeedUpdate(50) {
+		room.SendToTeacher(map[string]any{
+			"type":                  MsgTypeAnswerUpdate,
+			"user_id":               client.UserID,
+			"question_id":           answer.QuestionID,
+			"answered_count":        answeredCount,
+			"answered_question_ids": answeredIDs,
+			"timestamp":             answer.Timestamp,
+		})
+	}
 }

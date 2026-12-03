@@ -56,7 +56,7 @@ type Client struct {
 }
 
 func (c *Client) StartWritePump() {
-	bufCap := 256
+	bufCap := 64
 	if c.IsHost {
 		bufCap = 4096
 	}
@@ -179,6 +179,9 @@ type Room struct {
 	StartQuiz          atomic.Bool
 	Paused             atomic.Bool
 	Ended              atomic.Bool
+	Dirty              atomic.Bool
+	hostCount          atomic.Int32
+	lastHostFeedNs     atomic.Int64
 	Clients            map[uint]*Client
 	Participants       map[uint]bool
 	Kicked             map[uint]bool
@@ -220,24 +223,54 @@ type RoomSnapshot struct {
 	ParticipantCount int    `json:"participant_count"`
 }
 
-type Manager struct {
-	Rooms           map[string]*Room
-	beforeResetHook func()
-	mu              sync.RWMutex
+const numManagerShards = 64
+
+type managerShard struct {
+	mu    sync.RWMutex
+	rooms map[string]*Room
 }
 
-var manager = &Manager{
-	Rooms: make(map[string]*Room),
+type Manager struct {
+	shards          [numManagerShards]managerShard
+	beforeResetHook func()
+	hookMu          sync.RWMutex
 }
+
+func newManager() *Manager {
+	m := &Manager{}
+	for i := 0; i < numManagerShards; i++ {
+		m.shards[i].rooms = make(map[string]*Room)
+	}
+	return m
+}
+
+var manager = newManager()
 
 func GetManager() *Manager {
 	return manager
 }
 
+func fnv64aManager(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return h
+}
+
+func (m *Manager) shardFor(channelCode string) *managerShard {
+	return &m.shards[fnv64aManager(channelCode)&(numManagerShards-1)]
+}
+
 func (m *Manager) SetBeforeResetHook(fn func()) {
-	m.mu.Lock()
+	m.hookMu.Lock()
 	m.beforeResetHook = fn
-	m.mu.Unlock()
+	m.hookMu.Unlock()
 }
 
 func (m *Manager) CreateRoom(quizEventID uint, channelCode string, teacherID uint) *Room {
@@ -255,12 +288,15 @@ func (m *Manager) CreateRoom(quizEventID uint, channelCode string, teacherID uin
 		Violations:   make(map[uint]int),
 	}
 
-	m.mu.Lock()
-	if old, exists := m.Rooms[channelCode]; exists && old != nil {
+	sh := m.shardFor(channelCode)
+	sh.mu.Lock()
+	old, exists := sh.rooms[channelCode]
+	sh.rooms[channelCode] = room
+	sh.mu.Unlock()
+
+	if exists && old != nil {
 		old.CloseRoom()
 	}
-	m.Rooms[channelCode] = room
-	m.mu.Unlock()
 
 	return room
 }
@@ -297,41 +333,46 @@ func (m *Manager) RestoreRoomFromState(quizEventID uint, channelCode string, tea
 }
 
 func (m *Manager) GetRoom(channelCode string) (*Room, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	room, exists := m.Rooms[channelCode]
+	sh := m.shardFor(channelCode)
+	sh.mu.RLock()
+	room, exists := sh.rooms[channelCode]
+	sh.mu.RUnlock()
 	return room, exists
 }
 
 func (m *Manager) DeleteRoom(channelCode string) {
-	m.mu.Lock()
-	room, exists := m.Rooms[channelCode]
+	sh := m.shardFor(channelCode)
+	sh.mu.Lock()
+	room, exists := sh.rooms[channelCode]
 	if exists {
-		delete(m.Rooms, channelCode)
+		delete(sh.rooms, channelCode)
 	}
-	m.mu.Unlock()
+	sh.mu.Unlock()
 	if exists && room != nil {
 		room.CloseRoom()
 	}
 }
 
 func (m *Manager) Reset() {
-	m.mu.RLock()
+	m.hookMu.RLock()
 	hook := m.beforeResetHook
-	m.mu.RUnlock()
+	m.hookMu.RUnlock()
 	if hook != nil {
 		hook()
 	}
 
-	m.mu.Lock()
-	rooms := make([]*Room, 0, len(m.Rooms))
-	for _, r := range m.Rooms {
-		if r != nil {
-			rooms = append(rooms, r)
+	var rooms []*Room
+	for i := 0; i < numManagerShards; i++ {
+		sh := &m.shards[i]
+		sh.mu.Lock()
+		for _, r := range sh.rooms {
+			if r != nil {
+				rooms = append(rooms, r)
+			}
 		}
+		sh.rooms = make(map[string]*Room)
+		sh.mu.Unlock()
 	}
-	m.Rooms = make(map[string]*Room)
-	m.mu.Unlock()
 
 	for _, r := range rooms {
 		r.CloseRoom()
@@ -339,14 +380,17 @@ func (m *Manager) Reset() {
 }
 
 func (m *Manager) GetAllRoomsSnapshot() []RoomSnapshot {
-	m.mu.RLock()
-	rooms := make([]*Room, 0, len(m.Rooms))
-	for _, r := range m.Rooms {
-		if r != nil {
-			rooms = append(rooms, r)
+	rooms := make([]*Room, 0)
+	for i := 0; i < numManagerShards; i++ {
+		sh := &m.shards[i]
+		sh.mu.RLock()
+		for _, r := range sh.rooms {
+			if r != nil {
+				rooms = append(rooms, r)
+			}
 		}
+		sh.mu.RUnlock()
 	}
-	m.mu.RUnlock()
 
 	snapshots := make([]RoomSnapshot, 0, len(rooms))
 	for _, r := range rooms {
@@ -437,26 +481,43 @@ func (r *Room) GetConnectedStudentIDs() []uint {
 	return ids
 }
 
+func isRoomHostClient(c *Client, teacherID uint) bool {
+	return c != nil && (c.IsHost || c.UserID == teacherID)
+}
+
 func (r *Room) GetConnectedStudentsInfo() []ClientStudentInfo {
+	infos, _ := r.GetConnectedStudentsInfoLimited(0)
+	return infos
+}
+
+func (r *Room) GetConnectedStudentsInfoLimited(limit int) ([]ClientStudentInfo, int) {
 	r.mu.RLock()
-	out := make([]ClientStudentInfo, 0, len(r.Clients))
+	capHint := len(r.Clients)
+	if limit > 0 && capHint > limit {
+		capHint = limit
+	}
+	out := make([]ClientStudentInfo, 0, capHint)
+	total := 0
 	for uid, c := range r.Clients {
 		if c != nil && !c.IsHost && uid != r.TeacherID {
-			fullName := c.FullName
-			if fullName == "" {
-				fullName = c.Email
+			total++
+			if limit <= 0 || len(out) < limit {
+				fullName := c.FullName
+				if fullName == "" {
+					fullName = c.Email
+				}
+				out = append(out, ClientStudentInfo{
+					ID:       uid,
+					Email:    c.Email,
+					FullName: fullName,
+					UserType: c.UserType,
+				})
 			}
-			out = append(out, ClientStudentInfo{
-				ID:       uid,
-				Email:    c.Email,
-				FullName: fullName,
-				UserType: c.UserType,
-			})
 		}
 	}
 	r.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out
+	return out, total
 }
 
 func (r *Room) ConnectedClientCount() int {
@@ -465,10 +526,33 @@ func (r *Room) ConnectedClientCount() int {
 	return len(r.Clients)
 }
 
+func (r *Room) HasConnectedHosts() bool {
+	return r.hostCount.Load() > 0
+}
+
+func (r *Room) AllowHostFeedUpdate(maxPerSec int64) bool {
+	if maxPerSec <= 0 || r.ConnectedClientCount() <= 500 {
+		return true
+	}
+	minStep := int64(time.Second) / maxPerSec
+	now := time.Now().UnixNano()
+	prev := r.lastHostFeedNs.Load()
+	if now-prev < minStep {
+		return false
+	}
+	return r.lastHostFeedNs.CompareAndSwap(prev, now)
+}
+
 func (r *Room) RegisterClient(client *Client) {
 	r.mu.Lock()
 	old := r.Clients[client.UserID]
 	r.Clients[client.UserID] = client
+	if old != nil && old != client && isRoomHostClient(old, r.TeacherID) {
+		r.hostCount.Add(-1)
+	}
+	if old != client && isRoomHostClient(client, r.TeacherID) {
+		r.hostCount.Add(1)
+	}
 	r.mu.Unlock()
 
 	if old != nil && old != client {
@@ -482,14 +566,21 @@ func (r *Room) RegisterClient(client *Client) {
 func (r *Room) UnregisterClient(userID uint, client *Client) {
 	r.mu.Lock()
 	removed := false
+	var removedClient *Client
 	if cur, ok := r.Clients[userID]; ok && (client == nil || cur == client) {
+		removedClient = cur
 		delete(r.Clients, userID)
 		removed = true
+		if isRoomHostClient(cur, r.TeacherID) {
+			r.hostCount.Add(-1)
+		}
 	}
 	r.mu.Unlock()
 
 	if client != nil {
 		_ = client.Close()
+	} else if removedClient != nil {
+		_ = removedClient.Close()
 	}
 	if removed && verboseLogsFlag.Load() {
 		log.Printf("Client %d left room %s", userID, r.ID)
@@ -827,6 +918,7 @@ func (r *Room) CloseRoom() {
 		targets = append(targets, c)
 		delete(r.Clients, uid)
 	}
+	r.hostCount.Store(0)
 	r.mu.Unlock()
 
 	for _, c := range targets {

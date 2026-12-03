@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -285,6 +284,7 @@ func UpdateQuizEventFull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	utils.InvalidateQuizCache(quizEvent.ID, channelCode)
+	utils.InvalidateResultsCache(quizEvent.ID)
 
 	if targetStatus == "pending" && channelCode != "" {
 		if _, exists := socManager.GetManager().GetRoom(channelCode); !exists {
@@ -608,6 +608,7 @@ func UpdateQuizSettings(w http.ResponseWriter, r *http.Request) {
 		cc = *quizEvent.ChannelCode
 	}
 	utils.InvalidateQuizCache(quizEvent.ID, cc)
+	utils.InvalidateResultsCache(quizEvent.ID)
 
 	utils.RecordAudit(user, "quiz.update_settings", "quiz_event", quizEvent.ID, utils.SettingsToMap(settings))
 
@@ -630,131 +631,27 @@ func GetQuizResults(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var quizEvent models.QuizEvent
-	if err := db.DB.First(&quizEvent, quizID).Error; err != nil {
-		utils.WriteError(w, http.StatusNotFound, "Quiz not found")
+	cached, cStatus, cErr := utils.GetCachedQuizResults(uint(quizID))
+	if cErr != nil || cached == nil {
+		if cStatus == http.StatusNotFound {
+			utils.WriteError(w, http.StatusNotFound, "Quiz not found")
+		} else {
+			utils.WriteError(w, http.StatusInternalServerError, "Failed to load leaderboard")
+		}
 		return
 	}
 
-	if user.UserType != "admin" && quizEvent.UserID != user.ID {
-		var ownResult models.EventResult
-		if err := db.DB.Where("quiz_event_id = ? AND user_id = ?", quizEvent.ID, user.ID).First(&ownResult).Error; err != nil {
+	quizEvent := cached.QuizEvent
+	isPrivileged := user.UserType == "admin" || quizEvent.UserID == user.ID
+	if !isPrivileged {
+		if _, participated := cached.RankIdxByUser[user.ID]; !participated {
 			utils.WriteError(w, http.StatusForbidden, "Forbidden: only the host, admin, or participants can view results")
 			return
 		}
+		quizEvent.AccessPasscode = ""
 	}
 
-	leaderboard, err := utils.BuildLeaderboard(quizEvent.ID)
-	if err != nil {
-		utils.WriteError(w, http.StatusInternalServerError, "Failed to load leaderboard")
-		return
-	}
-
-	var totalScore, highestScore int
-	questionStats := make(map[int]map[string]any)
-	timeSums := make(map[int]float64)
-	timeCounts := make(map[int]int)
-	for _, entry := range leaderboard {
-		totalScore += entry.ExpScore
-		if entry.ExpScore > highestScore {
-			highestScore = entry.ExpScore
-		}
-		if breakdown, ok := entry.ExtraInfoJson["question_breakdown"].([]any); ok {
-			for _, item := range breakdown {
-				m, ok := item.(map[string]any)
-				if !ok {
-					continue
-				}
-				qIDFloat, _ := m["question_id"].(float64)
-				qID := int(qIDFloat)
-				stat, exists := questionStats[qID]
-				if !exists {
-					stat = map[string]any{
-						"question_id":         qID,
-						"text":                m["text"],
-						"type":                m["type"],
-						"correct":             0,
-						"attempts":            0,
-						"option_distribution": make(map[string]int),
-					}
-					questionStats[qID] = stat
-				}
-				stat["attempts"] = stat["attempts"].(int) + 1
-				if c, ok := m["correct"].(bool); ok && c {
-					stat["correct"] = stat["correct"].(int) + 1
-				}
-				if t, ok := m["time_taken_sec"].(float64); ok && t > 0 {
-					timeSums[qID] += t
-					timeCounts[qID]++
-				}
-				dist := stat["option_distribution"].(map[string]int)
-				if un, _ := m["unanswered"].(bool); un {
-					dist["Unanswered"]++
-				} else if ans := m["student_answer"]; ans != nil {
-					switch v := ans.(type) {
-					case []any:
-						for _, ch := range v {
-							label := strings.TrimSpace(fmt.Sprint(ch))
-							if label != "" {
-								dist[label]++
-							}
-						}
-					case string:
-						label := strings.TrimSpace(v)
-						if label != "" {
-							dist[label]++
-						}
-					default:
-						dist[fmt.Sprint(v)]++
-					}
-				}
-			}
-		}
-	}
-
-	for qID, stat := range questionStats {
-		att := stat["attempts"].(int)
-		corr := stat["correct"].(int)
-		diff := 0.0
-		if att > 0 {
-			diff = math.Round((float64(corr)/float64(att))*1000) / 1000
-		}
-		avgT := 0.0
-		if cnt := timeCounts[qID]; cnt > 0 {
-			avgT = math.Round((timeSums[qID]/float64(cnt))*100) / 100
-		}
-		stat["difficulty_index"] = diff
-		stat["avg_time_sec"] = avgT
-	}
-
-	avgScore := 0.0
-	if len(leaderboard) > 0 {
-		avgScore = float64(totalScore) / float64(len(leaderboard))
-	}
-
-	var totalPossiblePoints int
-	quizJson, jsonErr := quizEvent.GetQuizJsonFileMap()
-	settings := utils.DefaultQuizSettings()
-	questionMeta := make(map[int]map[string]any)
-	if jsonErr == nil {
-		settings = utils.ExtractQuizSettings(quizJson)
-		if qs, ok := quizJson["questions"].([]any); ok {
-			for idx, q := range qs {
-				if qm, ok := q.(map[string]any); ok {
-					if pts, ok := qm["points"].(float64); ok {
-						totalPossiblePoints += int(pts)
-					}
-					qID := idx + 1
-					if idVal, ok := qm["id"].(float64); ok && idVal > 0 {
-						qID = int(idVal)
-					}
-					questionMeta[qID] = qm
-				}
-			}
-		}
-	}
-
-	isPrivileged := user.UserType == "admin" || quizEvent.UserID == user.ID
+	settings := cached.Settings
 	allowReview := isPrivileged || settings.AllowStudentReview
 	showAnswers := isPrivileged || settings.ShowCorrectAnswers
 	showExplanations := isPrivileged || settings.ShowExplanations
@@ -763,155 +660,183 @@ func GetQuizResults(w http.ResponseWriter, r *http.Request) {
 	targetStudentID := user.ID
 	if isPrivileged {
 		if rawSID := strings.TrimSpace(r.URL.Query().Get("student_id")); rawSID != "" {
-			if parsedSID, err := strconv.Atoi(rawSID); err == nil && parsedSID > 0 {
+			if parsedSID, parseErr := strconv.Atoi(rawSID); parseErr == nil && parsedSID > 0 {
 				targetStudentID = uint(parsedSID)
 			}
 		}
 	}
 
-	totalParticipants := len(leaderboard)
-
 	var myReview []map[string]any
 	if allowReview {
-		for _, entry := range leaderboard {
-			if entry.UserID != targetStudentID {
-				continue
-			}
-			rawAnswersMap, _ := entry.ExtraInfoJson["answers"].(map[string]any)
-			if breakdown, ok := entry.ExtraInfoJson["question_breakdown"].([]any); ok {
-				myReview = make([]map[string]any, 0, len(breakdown))
-				for _, rawItem := range breakdown {
-					item, ok := rawItem.(map[string]any)
-					if !ok {
-						continue
-					}
-					qIDFloat, _ := item["question_id"].(float64)
-					qID := int(qIDFloat)
-					qMeta := questionMeta[qID]
-
-					studentAnswer := item["student_answer"]
-					if studentAnswer == nil && rawAnswersMap != nil {
-						if ansObj, ok := rawAnswersMap[strconv.Itoa(qID)].(map[string]any); ok {
-							studentAnswer = ansObj["answer"]
+		if rawExtra, exists := cached.RawExtraByUser[targetStudentID]; exists && len(rawExtra) > 0 {
+			var extraMap map[string]any
+			if json.Unmarshal(rawExtra, &extraMap) == nil {
+				rawAnswersMap, _ := extraMap["answers"].(map[string]any)
+				if breakdown, ok := extraMap["question_breakdown"].([]any); ok {
+					myReview = make([]map[string]any, 0, len(breakdown))
+					for _, rawItem := range breakdown {
+						item, ok := rawItem.(map[string]any)
+						if !ok {
+							continue
 						}
-					}
+						qIDFloat, _ := item["question_id"].(float64)
+						qID := int(qIDFloat)
+						qMeta := cached.QuestionMeta[qID]
 
-					unanswered := false
-					if unVal, hasUn := item["unanswered"].(bool); hasUn {
-						unanswered = unVal
-					} else {
-						unanswered = studentAnswer == nil
-						if !unanswered {
-							if sArr, ok := studentAnswer.([]any); ok && len(sArr) == 0 {
-								unanswered = true
-							} else if sStrArr, ok := studentAnswer.([]string); ok && len(sStrArr) == 0 {
-								unanswered = true
-							} else if strVal, ok := studentAnswer.(string); ok && strings.TrimSpace(strVal) == "" {
-								unanswered = true
+						studentAnswer := item["student_answer"]
+						if studentAnswer == nil && rawAnswersMap != nil {
+							if ansObj, ok := rawAnswersMap[strconv.Itoa(qID)].(map[string]any); ok {
+								studentAnswer = ansObj["answer"]
 							}
 						}
-					}
 
-					qType := strings.TrimSpace(strings.ToLower(fmt.Sprint(item["type"])))
-					if qType == "" && qMeta != nil {
-						qType = strings.TrimSpace(strings.ToLower(fmt.Sprint(qMeta["type"])))
-					}
+						unanswered := false
+						if unVal, hasUn := item["unanswered"].(bool); hasUn {
+							unanswered = unVal
+						} else {
+							unanswered = studentAnswer == nil
+							if !unanswered {
+								if sArr, ok := studentAnswer.([]any); ok && len(sArr) == 0 {
+									unanswered = true
+								} else if sStrArr, ok := studentAnswer.([]string); ok && len(sStrArr) == 0 {
+									unanswered = true
+								} else if strVal, ok := studentAnswer.(string); ok && strings.TrimSpace(strVal) == "" {
+									unanswered = true
+								}
+							}
+						}
 
-					correctAnswer := item["correct_answer"]
-					if correctAnswer == nil && qMeta != nil {
-						if qType == "numeric" {
-							correctAnswer = qMeta["correct_answer"]
-						} else if opts, ok := qMeta["options"].([]any); ok {
-							correctList := make([]string, 0)
-							for _, rawOpt := range opts {
-								if optMap, ok := rawOpt.(map[string]any); ok {
-									if isCorr, _ := optMap["correct"].(bool); isCorr {
-										if txt, ok := optMap["option"].(string); ok && strings.TrimSpace(txt) != "" {
-											correctList = append(correctList, txt)
+						qType := strings.TrimSpace(strings.ToLower(fmt.Sprint(item["type"])))
+						if qType == "" && qMeta != nil {
+							qType = strings.TrimSpace(strings.ToLower(fmt.Sprint(qMeta["type"])))
+						}
+
+						correctAnswer := item["correct_answer"]
+						if correctAnswer == nil && qMeta != nil {
+							if qType == "numeric" {
+								correctAnswer = qMeta["correct_answer"]
+							} else if opts, ok := qMeta["options"].([]any); ok {
+								correctList := make([]string, 0)
+								for _, rawOpt := range opts {
+									if optMap, ok := rawOpt.(map[string]any); ok {
+										if isCorr, _ := optMap["correct"].(bool); isCorr {
+											if txt, ok := optMap["option"].(string); ok && strings.TrimSpace(txt) != "" {
+												correctList = append(correctList, txt)
+											}
 										}
 									}
 								}
-							}
-							if len(correctList) > 0 {
-								correctAnswer = correctList
-							}
-						}
-					}
-
-					reviewRow := map[string]any{
-						"question_id":     qID,
-						"text":            item["text"],
-						"type":            item["type"],
-						"correct":         item["correct"],
-						"unanswered":      unanswered,
-						"points_earned":   item["points_earned"],
-						"points_possible": item["points_possible"],
-						"student_answer":  studentAnswer,
-						"time_taken_sec":  item["time_taken_sec"],
-					}
-					if qMeta != nil {
-						if htmlPrompt, ok := qMeta["content_html"].(string); ok && htmlPrompt != "" {
-							reviewRow["content_html"] = htmlPrompt
-						}
-						if opts, ok := qMeta["options"].([]any); ok {
-							sanitizedOpts := make([]map[string]any, 0, len(opts))
-							for _, rawOpt := range opts {
-								if optMap, ok := rawOpt.(map[string]any); ok {
-									copiedOpt := map[string]any{
-										"option": optMap["option"],
-									}
-									if optHTML, ok := optMap["html"].(string); ok && optHTML != "" {
-										copiedOpt["html"] = optHTML
-									}
-									if showAnswers {
-										copiedOpt["correct"] = optMap["correct"]
-									}
-									sanitizedOpts = append(sanitizedOpts, copiedOpt)
+								if len(correctList) > 0 {
+									correctAnswer = correctList
 								}
 							}
-							reviewRow["options"] = sanitizedOpts
 						}
-						if showExplanations {
-							if exp, ok := qMeta["explanation"].(string); ok && exp != "" {
-								reviewRow["explanation"] = exp
+
+						reviewRow := map[string]any{
+							"question_id":     qID,
+							"text":            item["text"],
+							"type":            item["type"],
+							"correct":         item["correct"],
+							"unanswered":      unanswered,
+							"points_earned":   item["points_earned"],
+							"points_possible": item["points_possible"],
+							"student_answer":  studentAnswer,
+							"time_taken_sec":  item["time_taken_sec"],
+						}
+						if qMeta != nil {
+							if htmlPrompt, ok := qMeta["content_html"].(string); ok && htmlPrompt != "" {
+								reviewRow["content_html"] = htmlPrompt
 							}
-							if expHTML, ok := qMeta["explanation_html"].(string); ok && expHTML != "" {
-								reviewRow["explanation_html"] = expHTML
+							if opts, ok := qMeta["options"].([]any); ok {
+								sanitizedOpts := make([]map[string]any, 0, len(opts))
+								for _, rawOpt := range opts {
+									if optMap, ok := rawOpt.(map[string]any); ok {
+										copiedOpt := map[string]any{
+											"option": optMap["option"],
+										}
+										if optHTML, ok := optMap["html"].(string); ok && optHTML != "" {
+											copiedOpt["html"] = optHTML
+										}
+										if showAnswers {
+											copiedOpt["correct"] = optMap["correct"]
+										}
+										sanitizedOpts = append(sanitizedOpts, copiedOpt)
+									}
+								}
+								reviewRow["options"] = sanitizedOpts
+							}
+							if showExplanations {
+								if exp, ok := qMeta["explanation"].(string); ok && exp != "" {
+									reviewRow["explanation"] = exp
+								}
+								if expHTML, ok := qMeta["explanation_html"].(string); ok && expHTML != "" {
+									reviewRow["explanation_html"] = expHTML
+								}
 							}
 						}
+						if showAnswers {
+							reviewRow["correct_answer"] = correctAnswer
+						}
+						myReview = append(myReview, reviewRow)
 					}
-					if showAnswers {
-						reviewRow["correct_answer"] = correctAnswer
-					}
-					myReview = append(myReview, reviewRow)
 				}
 			}
-			break
 		}
 	}
 
-	if !isPrivileged {
-		filtered := make([]utils.LeaderboardEntry, 0, len(leaderboard))
-		for _, entry := range leaderboard {
-			if entry.ExtraInfoJson != nil {
-				delete(entry.ExtraInfoJson, "answers")
-				delete(entry.ExtraInfoJson, "question_breakdown")
-			}
-			if showLeaderboard || entry.UserID == user.ID {
-				filtered = append(filtered, entry)
+	allLeaderboard := cached.SummaryLeaderboard
+	var leaderboard []utils.LeaderboardEntry
+	if !isPrivileged && !showLeaderboard {
+		if idx, ok := cached.RankIdxByUser[user.ID]; ok && idx >= 0 && idx < len(allLeaderboard) {
+			leaderboard = []utils.LeaderboardEntry{allLeaderboard[idx]}
+		} else {
+			leaderboard = []utils.LeaderboardEntry{}
+		}
+	} else {
+		offset := 0
+		if rawOff := strings.TrimSpace(r.URL.Query().Get("offset")); rawOff != "" {
+			if parsedOff, parseErr := strconv.Atoi(rawOff); parseErr == nil && parsedOff > 0 {
+				offset = parsedOff
 			}
 		}
-		leaderboard = filtered
+		limit := 200
+		if rawLim := strings.TrimSpace(r.URL.Query().Get("limit")); rawLim != "" {
+			if strings.EqualFold(rawLim, "all") {
+				limit = 10000
+			} else if parsedLim, parseErr := strconv.Atoi(rawLim); parseErr == nil && parsedLim > 0 {
+				limit = parsedLim
+				if limit > 10000 {
+					limit = 10000
+				}
+			}
+		}
+
+		if offset >= len(allLeaderboard) {
+			leaderboard = []utils.LeaderboardEntry{}
+		} else {
+			end := offset + limit
+			if end > len(allLeaderboard) {
+				end = len(allLeaderboard)
+			}
+			leaderboard = make([]utils.LeaderboardEntry, end-offset)
+			copy(leaderboard, allLeaderboard[offset:end])
+		}
+
+		if !isPrivileged {
+			if myIdx, ok := cached.RankIdxByUser[user.ID]; ok && (myIdx < offset || myIdx >= offset+limit) {
+				leaderboard = append(leaderboard, allLeaderboard[myIdx])
+			}
+		}
 	}
 
 	utils.WriteJSON(w, http.StatusOK, map[string]any{
 		"quiz_event":            quizEvent,
 		"leaderboard":           leaderboard,
-		"total_participants":    totalParticipants,
-		"average_score":         avgScore,
-		"highest_score":         highestScore,
-		"total_possible_points": totalPossiblePoints,
-		"question_stats":        questionStats,
+		"total_participants":    cached.TotalParticipants,
+		"average_score":         cached.AverageScore,
+		"highest_score":         cached.HighestScore,
+		"total_possible_points": cached.TotalPossiblePoints,
+		"question_stats":        cached.QuestionStats,
 		"settings":              settings,
 		"review_allowed":        allowReview,
 		"show_correct_answers":  showAnswers,

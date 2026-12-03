@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -175,7 +176,10 @@ func registerStudentPool(client *http.Client, baseURL, prefix string, count int)
 	var idx atomic.Int64
 	var firstErr error
 	var errOnce sync.Once
-	workers := 8
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 8 {
+		workers = 8
+	}
 	if count < workers {
 		workers = count
 	}
@@ -740,13 +744,221 @@ func runMixedLoad(client *http.Client, baseURL, code string, quizID uint, teache
 	return res, nil
 }
 
+func runMultiRoomWS(client *http.Client, baseURL string, teacher userCred, students []userCred, numRooms, perRoom, answersPerStudent int) (benchResult, error) {
+	if len(students) < numRooms*perRoom {
+		return benchResult{}, fmt.Errorf("need %d students, have %d", numRooms*perRoom, len(students))
+	}
+
+	type roomSetup struct {
+		quizID uint
+		code   string
+		slice  []userCred
+		tWS    *websocket.Conn
+	}
+	rooms := make([]roomSetup, numRooms)
+
+	for r := 0; r < numRooms; r++ {
+		qID, code, err := createSampleQuiz(client, baseURL, teacher.Token, fmt.Sprintf("MultiRoom_%d_%d", r, time.Now().UnixNano()))
+		if err != nil {
+			return benchResult{}, err
+		}
+		slice := students[r*perRoom : (r+1)*perRoom]
+		if _, jErr := runJoinStorm(client, baseURL, code, slice); jErr != nil {
+			return benchResult{}, fmt.Errorf("join room %d failed: %w", r, jErr)
+		}
+		tWS, dErr := dialWSConn(wsEndpoint(baseURL, code, teacher.Token))
+		if dErr != nil {
+			return benchResult{}, fmt.Errorf("teacher dial room %d failed: %w", r, dErr)
+		}
+		go func(tw *websocket.Conn) {
+			for {
+				if _, _, rErr := tw.ReadMessage(); rErr != nil {
+					return
+				}
+			}
+		}(tWS)
+		rooms[r] = roomSetup{quizID: qID, code: code, slice: slice, tWS: tWS}
+	}
+	defer func() {
+		for _, r := range rooms {
+			if r.tWS != nil {
+				_ = r.tWS.Close()
+			}
+		}
+	}()
+
+	type studentSession struct {
+		conn    *websocket.Conn
+		sentCh  chan time.Time
+		started chan struct{}
+		lats    []int64
+		errs    int64
+		done    chan struct{}
+	}
+
+	totalConns := numRooms * perRoom
+	sessions := make([]*studentSession, totalConns)
+	var dialErrs atomic.Int64
+	var dialWG sync.WaitGroup
+	sem := make(chan struct{}, 64)
+
+	for r := 0; r < numRooms; r++ {
+		rm := rooms[r]
+		for sIdx, cred := range rm.slice {
+			globalIdx := r*perRoom + sIdx
+			dialWG.Add(1)
+			go func(gIdx int, code string, tok string) {
+				defer dialWG.Done()
+				sem <- struct{}{}
+				conn, dErr := dialWSConn(wsEndpoint(baseURL, code, tok))
+				<-sem
+				if dErr != nil {
+					dialErrs.Add(1)
+					return
+				}
+				sess := &studentSession{
+					conn:    conn,
+					sentCh:  make(chan time.Time, answersPerStudent+32),
+					started: make(chan struct{}),
+					lats:    make([]int64, 0, answersPerStudent),
+					done:    make(chan struct{}),
+				}
+				sessions[gIdx] = sess
+
+				go func() {
+					defer close(sess.done)
+					var startOnce sync.Once
+					acks := 0
+					for {
+						_, msgBytes, rErr := conn.ReadMessage()
+						if rErr != nil {
+							return
+						}
+						var frame struct {
+							Type string `json:"type"`
+						}
+						if json.Unmarshal(msgBytes, &frame) != nil {
+							continue
+						}
+						switch frame.Type {
+						case "start_quiz_event":
+							startOnce.Do(func() { close(sess.started) })
+						case "answer_ack":
+							select {
+							case t0 := <-sess.sentCh:
+								sess.lats = append(sess.lats, time.Since(t0).Microseconds())
+							default:
+							}
+							acks++
+							if acks >= answersPerStudent {
+								return
+							}
+						}
+					}
+				}()
+			}(globalIdx, rm.code, cred.Token)
+		}
+	}
+	dialWG.Wait()
+	if dialErrs.Load() > 0 {
+		for _, s := range sessions {
+			if s != nil {
+				_ = s.conn.Close()
+			}
+		}
+		return benchResult{}, fmt.Errorf("%d WS connections failed during multi-room dial", dialErrs.Load())
+	}
+
+	// Start all rooms in parallel
+	var startWG sync.WaitGroup
+	var startErr atomic.Bool
+	for r := 0; r < numRooms; r++ {
+		startWG.Add(1)
+		go func(qID uint) {
+			defer startWG.Done()
+			st, _, _, err := doJSONReq(client, http.MethodPost, fmt.Sprintf("%s/quiz/%d/start", baseURL, qID), teacher.Token, nil)
+			if err != nil || st != http.StatusOK {
+				startErr.Store(true)
+			}
+		}(rooms[r].quizID)
+	}
+	startWG.Wait()
+	if startErr.Load() {
+		return benchResult{}, fmt.Errorf("failed starting one or more rooms")
+	}
+
+	for _, s := range sessions {
+		select {
+		case <-s.started:
+		case <-time.After(15 * time.Second):
+			return benchResult{}, fmt.Errorf("timed out waiting for start_quiz_event in multi-room")
+		}
+	}
+
+	startWall := time.Now()
+	var sendWG sync.WaitGroup
+	for _, s := range sessions {
+		sendWG.Add(1)
+		go func(sess *studentSession) {
+			defer sendWG.Done()
+			for a := 0; a < answersPerStudent; a++ {
+				frame := map[string]any{
+					"type":    "answer",
+					"payload": sampleAnswerPayload(a),
+				}
+				sess.sentCh <- time.Now()
+				if wErr := sess.conn.WriteJSON(frame); wErr != nil {
+					sess.errs++
+					return
+				}
+			}
+		}(s)
+	}
+	sendWG.Wait()
+
+	deadline := time.After(60 * time.Second)
+	for _, s := range sessions {
+		select {
+		case <-s.done:
+		case <-deadline:
+			_ = s.conn.Close()
+			return benchResult{}, fmt.Errorf("timed out waiting for multi-room answer_ack replies")
+		}
+	}
+	elapsed := time.Since(startWall)
+
+	for _, s := range sessions {
+		_ = s.conn.Close()
+	}
+
+	for _, rm := range rooms {
+		st, _, raw, err := doJSONReq(client, http.MethodPost, fmt.Sprintf("%s/quiz/%d/end", baseURL, rm.quizID), teacher.Token, nil)
+		if err != nil || st != http.StatusOK {
+			return benchResult{}, fmt.Errorf("end quiz %d failed (%d, %v): %s", rm.quizID, st, err, string(raw))
+		}
+	}
+
+	allLats := make([]int64, 0, totalConns*answersPerStudent)
+	var totalErrs int64
+	for _, s := range sessions {
+		allLats = append(allLats, s.lats...)
+		totalErrs += s.errs
+	}
+	extra := fmt.Sprintf("simultaneous_rooms=%d concurrent_student_ws=%d concurrent_total_ws=%d", numRooms, totalConns, totalConns+numRooms)
+	return summarizeLatenciesUs(
+		fmt.Sprintf("Multi-Room WS (%d rooms x %d students x %d answers)", numRooms, perRoom, answersPerStudent),
+		allLats, totalErrs, elapsed, nil, extra,
+	), nil
+}
+
 func main() {
 	target := flag.String("target", "http://127.0.0.1:18080", "Target backend base URL")
-	mode := flag.String("mode", "all", "Scenario mode: all, health, profile, quiz-detail, join, ws-answers, mixed")
+	mode := flag.String("mode", "all", "Scenario mode: all, health, profile, quiz-detail, join, ws-answers, mixed, multi-room, results-storm")
 	concurrency := flag.Int("concurrency", 128, "Concurrent HTTP worker goroutines")
 	duration := flag.Duration("duration", 5*time.Second, "Duration per HTTP/mixed scenario")
-	wsStudents := flag.Int("ws-students", 200, "Concurrent student WebSockets")
-	wsAnswers := flag.Int("ws-answers", 50, "Answers sent per student in ws-answers mode")
+	wsStudents := flag.Int("ws-students", 200, "Concurrent student WebSockets per room")
+	wsAnswers := flag.Int("ws-answers", 50, "Answers sent per student in WS modes")
+	roomsFlag := flag.Int("rooms", 1, "Simultaneous rooms in multi-room mode")
 	adminKey := flag.String("admin-key", "bench-admin-key", "Admin registration key (unused unless needed)")
 	flag.Parse()
 
@@ -754,8 +966,8 @@ func main() {
 	baseURL := strings.TrimRight(*target, "/")
 
 	poolSize := *concurrency * 2
-	if *wsStudents*2 > poolSize {
-		poolSize = *wsStudents * 2
+	if *wsStudents**roomsFlag*2 > poolSize {
+		poolSize = *wsStudents * *roomsFlag * 2
 	}
 	if poolSize < 512 {
 		poolSize = 512
@@ -780,8 +992,8 @@ func main() {
 
 	ts := time.Now().UnixNano()
 	fmt.Printf("================================================================\n")
-	fmt.Printf("Quizzer Load Test | target=%s | mode=%s | http_conc=%d | dur=%s | ws_students=%d | ws_answers=%d\n",
-		baseURL, *mode, *concurrency, *duration, *wsStudents, *wsAnswers)
+	fmt.Printf("Quizzer Load Test | target=%s | mode=%s | http_conc=%d | dur=%s | rooms=%d | ws_students=%d | ws_answers=%d\n",
+		baseURL, *mode, *concurrency, *duration, *roomsFlag, *wsStudents, *wsAnswers)
 	fmt.Printf("================================================================\n")
 
 	runScenario := func(name string) bool {
@@ -809,6 +1021,9 @@ func main() {
 		log.Fatalf("Failed creating teacher: %v", err)
 	}
 	studentCount := *wsStudents
+	if *mode == "multi-room" && *roomsFlag > 1 {
+		studentCount = *roomsFlag * *wsStudents
+	}
 	if studentCount < 32 {
 		studentCount = 32
 	}
@@ -892,6 +1107,45 @@ func main() {
 		}
 		mr.printSummary()
 		results = append(results, mr)
+	}
+
+	if *mode == "multi-room" {
+		mrr, err := runMultiRoomWS(client, baseURL, teacher, students, *roomsFlag, *wsStudents, *wsAnswers)
+		if err != nil {
+			log.Fatalf("Multi-room WS benchmark failed: %v", err)
+		}
+		mrr.printSummary()
+		results = append(results, mrr)
+	}
+
+	if *mode == "results-storm" {
+		quizID, code, qErr := createSampleQuiz(client, baseURL, teacher.Token, fmt.Sprintf("ResultsStorm_%d", ts))
+		if qErr != nil {
+			log.Fatalf("Failed creating results-storm quiz: %v", qErr)
+		}
+		if _, jErr := runJoinStorm(client, baseURL, code, students[:*wsStudents]); jErr != nil {
+			log.Fatalf("Results-storm join failed: %v", jErr)
+		}
+		wsRes, wsErr := runWSStorm(client, baseURL, code, quizID, teacher, students[:*wsStudents], 5)
+		if wsErr != nil {
+			log.Fatalf("Results-storm WS warmup failed: %v", wsErr)
+		}
+		_ = wsRes
+		resultsURL := fmt.Sprintf("%s/quiz/%d/results", baseURL, quizID)
+		rs := runHTTPBenchmark(
+			fmt.Sprintf("GET /quiz/%d/results (%d participants thundering herd)", quizID, *wsStudents),
+			client, *concurrency, *duration,
+			func(workerID, iter int) (*http.Request, error) {
+				req, reqErr := http.NewRequest(http.MethodGet, resultsURL, nil)
+				if reqErr != nil {
+					return nil, reqErr
+				}
+				req.Header.Set("Authorization", "Bearer "+httpTokPool[(workerID+iter)%len(httpTokPool)].Token)
+				return req, nil
+			},
+		)
+		rs.printSummary()
+		results = append(results, rs)
 	}
 
 	// Exit non-zero if any unexpected HTTP/WS errors occurred
