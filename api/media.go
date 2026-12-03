@@ -14,8 +14,6 @@ import (
 	"OnlineQuizSystem/db"
 	"OnlineQuizSystem/models"
 	"OnlineQuizSystem/utils"
-
-	"github.com/gorilla/mux"
 )
 
 func getMediaUploadDir() string {
@@ -228,7 +226,7 @@ func UploadMediaHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func ServeMediaHandler(w http.ResponseWriter, r *http.Request) {
-	uuidStr := strings.TrimSpace(mux.Vars(r)["uuid"])
+	uuidStr := strings.TrimSpace(r.PathValue("uuid"))
 	if uuidStr == "" {
 		utils.WriteError(w, http.StatusBadRequest, "Missing media identifier")
 		return
@@ -296,7 +294,7 @@ func DeleteMediaHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	uuidStr := strings.TrimSpace(mux.Vars(r)["uuid"])
+	uuidStr := strings.TrimSpace(r.PathValue("uuid"))
 	var asset models.MediaAsset
 	if err := db.DB.Where("uuid = ?", uuidStr).First(&asset).Error; err != nil {
 		utils.WriteError(w, http.StatusNotFound, "Media asset not found")

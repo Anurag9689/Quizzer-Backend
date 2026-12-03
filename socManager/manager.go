@@ -1,8 +1,11 @@
 package socManager
 
 import (
+	"encoding/json"
 	"errors"
 	"log"
+	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -11,30 +14,155 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-type Client struct {
-	Conn     *websocket.Conn
-	UserID   uint
-	UserType string
-	IsHost   bool
-	writeMu  sync.Mutex
+var (
+	ErrClientSendBufferFull = errors.New("websocket client send buffer full")
+	ErrClientClosed         = errors.New("websocket client closed")
+
+	verboseLogsFlag atomic.Bool
+)
+
+func init() {
+	SetVerboseLogging(strings.EqualFold(strings.TrimSpace(os.Getenv("VERBOSE_LOGS")), "true"))
 }
 
-func (c *Client) WriteJSON(v any) error {
+func SetVerboseLogging(enabled bool) {
+	verboseLogsFlag.Store(enabled)
+}
+
+type wsOutbound struct {
+	prepared *websocket.PreparedMessage
+	raw      []byte
+}
+
+type ClientStudentInfo struct {
+	ID       uint   `json:"id"`
+	Email    string `json:"email"`
+	FullName string `json:"full_name"`
+	UserType string `json:"user_type"`
+}
+
+type Client struct {
+	Conn      *websocket.Conn
+	UserID    uint
+	UserType  string
+	Email     string
+	FullName  string
+	IsHost    bool
+	writeMu   sync.Mutex
+	send      chan wsOutbound
+	closeMu   sync.RWMutex
+	closed    bool
+	closeOnce sync.Once
+}
+
+func (c *Client) StartWritePump() {
+	bufCap := 256
+	if c.IsHost {
+		bufCap = 4096
+	}
+	c.closeMu.Lock()
+	if c.closed {
+		c.closeMu.Unlock()
+		return
+	}
+	if c.send == nil {
+		c.send = make(chan wsOutbound, bufCap)
+	}
+	sendCh := c.send
+	c.closeMu.Unlock()
+
+	go func() {
+		defer func() {
+			if c.Conn != nil {
+				_ = c.Conn.Close()
+			}
+		}()
+		for msg := range sendCh {
+			if c.Conn == nil {
+				continue
+			}
+			_ = c.Conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			var err error
+			if msg.prepared != nil {
+				err = c.Conn.WritePreparedMessage(msg.prepared)
+			} else {
+				err = c.Conn.WriteMessage(websocket.TextMessage, msg.raw)
+			}
+			if err != nil {
+				return
+			}
+		}
+		if c.Conn != nil {
+			_ = c.Conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			_ = c.Conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+		}
+	}()
+}
+
+func (c *Client) enqueue(out wsOutbound) (error, bool) {
+	c.closeMu.RLock()
+	defer c.closeMu.RUnlock()
+	if c.closed {
+		return ErrClientClosed, true
+	}
+	if c.send == nil {
+		return nil, false
+	}
+	select {
+	case c.send <- out:
+		return nil, true
+	default:
+		return ErrClientSendBufferFull, true
+	}
+}
+
+func (c *Client) EnqueuePrepared(pm *websocket.PreparedMessage) error {
+	if pm == nil {
+		return errors.New("nil prepared message")
+	}
+	if err, handled := c.enqueue(wsOutbound{prepared: pm}); handled {
+		return err
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.Conn == nil {
 		return errors.New("nil websocket connection")
 	}
-	return c.Conn.WriteJSON(v)
+	return c.Conn.WritePreparedMessage(pm)
 }
 
-func (c *Client) Close() error {
+func (c *Client) WriteJSON(v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if qErr, handled := c.enqueue(wsOutbound{raw: raw}); handled {
+		return qErr
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.Conn == nil {
-		return nil
+		return errors.New("nil websocket connection")
 	}
-	return c.Conn.Close()
+	return c.Conn.WriteMessage(websocket.TextMessage, raw)
+}
+
+func (c *Client) Close() error {
+	c.closeOnce.Do(func() {
+		c.closeMu.Lock()
+		c.closed = true
+		sendCh := c.send
+		c.closeMu.Unlock()
+
+		if sendCh != nil {
+			close(sendCh)
+		} else if c.Conn != nil {
+			c.writeMu.Lock()
+			_ = c.Conn.Close()
+			c.writeMu.Unlock()
+		}
+	})
+	return nil
 }
 
 type Room struct {
@@ -93,8 +221,9 @@ type RoomSnapshot struct {
 }
 
 type Manager struct {
-	Rooms map[string]*Room
-	mu    sync.RWMutex
+	Rooms           map[string]*Room
+	beforeResetHook func()
+	mu              sync.RWMutex
 }
 
 var manager = &Manager{
@@ -105,8 +234,16 @@ func GetManager() *Manager {
 	return manager
 }
 
+func (m *Manager) SetBeforeResetHook(fn func()) {
+	m.mu.Lock()
+	m.beforeResetHook = fn
+	m.mu.Unlock()
+}
+
 func (m *Manager) CreateRoom(quizEventID uint, channelCode string, teacherID uint) *Room {
-	log.Printf("Creating room - quizEventID: %d | channel_code: %s | teacherID: %d", quizEventID, channelCode, teacherID)
+	if verboseLogsFlag.Load() {
+		log.Printf("Creating room - quizEventID: %d | channel_code: %s | teacherID: %d", quizEventID, channelCode, teacherID)
+	}
 	room := &Room{
 		ID:           channelCode,
 		QuizEventID:  quizEventID,
@@ -179,6 +316,13 @@ func (m *Manager) DeleteRoom(channelCode string) {
 }
 
 func (m *Manager) Reset() {
+	m.mu.RLock()
+	hook := m.beforeResetHook
+	m.mu.RUnlock()
+	if hook != nil {
+		hook()
+	}
+
 	m.mu.Lock()
 	rooms := make([]*Room, 0, len(m.Rooms))
 	for _, r := range m.Rooms {
@@ -293,6 +437,34 @@ func (r *Room) GetConnectedStudentIDs() []uint {
 	return ids
 }
 
+func (r *Room) GetConnectedStudentsInfo() []ClientStudentInfo {
+	r.mu.RLock()
+	out := make([]ClientStudentInfo, 0, len(r.Clients))
+	for uid, c := range r.Clients {
+		if c != nil && !c.IsHost && uid != r.TeacherID {
+			fullName := c.FullName
+			if fullName == "" {
+				fullName = c.Email
+			}
+			out = append(out, ClientStudentInfo{
+				ID:       uid,
+				Email:    c.Email,
+				FullName: fullName,
+				UserType: c.UserType,
+			})
+		}
+	}
+	r.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func (r *Room) ConnectedClientCount() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.Clients)
+}
+
 func (r *Room) RegisterClient(client *Client) {
 	r.mu.Lock()
 	old := r.Clients[client.UserID]
@@ -302,7 +474,9 @@ func (r *Room) RegisterClient(client *Client) {
 	if old != nil && old != client {
 		_ = old.Close()
 	}
-	log.Printf("Client %d (%s) joined room %s", client.UserID, client.UserType, r.ID)
+	if verboseLogsFlag.Load() {
+		log.Printf("Client %d (%s) joined room %s", client.UserID, client.UserType, r.ID)
+	}
 }
 
 func (r *Room) UnregisterClient(userID uint, client *Client) {
@@ -317,7 +491,7 @@ func (r *Room) UnregisterClient(userID uint, client *Client) {
 	if client != nil {
 		_ = client.Close()
 	}
-	if removed {
+	if removed && verboseLogsFlag.Load() {
 		log.Printf("Client %d left room %s", userID, r.ID)
 	}
 }
@@ -537,13 +711,32 @@ func (r *Room) ExportPersistentState() RoomPersistentState {
 }
 
 func (r *Room) sendToClients(targets []*Client, message any) {
+	if len(targets) == 0 {
+		return
+	}
+	raw, err := json.Marshal(message)
+	if err != nil {
+		log.Printf("WebSocket marshal error in room %s: %v", r.ID, err)
+		return
+	}
+	pm, err := websocket.NewPreparedMessage(websocket.TextMessage, raw)
+	if err != nil {
+		log.Printf("WebSocket prepared message error in room %s: %v", r.ID, err)
+		return
+	}
 	for _, client := range targets {
 		if client == nil {
 			continue
 		}
-		if err := client.WriteJSON(message); err != nil {
-			log.Printf("WebSocket send error to user %d in room %s: %v", client.UserID, r.ID, err)
-			r.UnregisterClient(client.UserID, client)
+		if sendErr := client.EnqueuePrepared(pm); sendErr != nil {
+			if errors.Is(sendErr, ErrClientClosed) {
+				r.UnregisterClient(client.UserID, client)
+			} else if !errors.Is(sendErr, ErrClientSendBufferFull) {
+				if verboseLogsFlag.Load() {
+					log.Printf("WebSocket send error to user %d in room %s: %v", client.UserID, r.ID, sendErr)
+				}
+				r.UnregisterClient(client.UserID, client)
+			}
 		}
 	}
 }

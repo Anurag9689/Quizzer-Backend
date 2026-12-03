@@ -13,8 +13,6 @@ import (
 	"OnlineQuizSystem/socManager"
 	"OnlineQuizSystem/sockets"
 	"OnlineQuizSystem/utils"
-
-	"github.com/gorilla/mux"
 )
 
 func StartQuiz(w http.ResponseWriter, r *http.Request) {
@@ -24,7 +22,7 @@ func StartQuiz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	quizID, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil || quizID <= 0 {
 		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
 		return
@@ -90,6 +88,7 @@ func StartQuiz(w http.ResponseWriter, r *http.Request) {
 		utils.WriteError(w, http.StatusInternalServerError, "Failed to start quiz")
 		return
 	}
+	utils.InvalidateQuizCache(quizEvent.ID, channelCode)
 
 	room.SetTimeBounds(startMs, endMs)
 
@@ -139,7 +138,7 @@ func EndQuiz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	quizID, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil || quizID <= 0 {
 		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
 		return
@@ -182,7 +181,7 @@ func PauseQuiz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	quizID, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil || quizID <= 0 {
 		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
 		return
@@ -238,6 +237,7 @@ func PauseQuiz(w http.ResponseWriter, r *http.Request) {
 		utils.WriteError(w, http.StatusInternalServerError, "Failed to update quiz status")
 		return
 	}
+	utils.InvalidateQuizCache(quizEvent.ID, channelCode)
 
 	sockets.PersistRoomState(quizEvent.ID, room)
 	utils.RecordAudit(user, "quiz.pause", "quiz_event", quizEvent.ID, map[string]any{
@@ -271,7 +271,7 @@ func ResumeQuiz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	quizID, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil || quizID <= 0 {
 		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
 		return
@@ -335,6 +335,7 @@ func ResumeQuiz(w http.ResponseWriter, r *http.Request) {
 		utils.WriteError(w, http.StatusInternalServerError, "Failed to update quiz status")
 		return
 	}
+	utils.InvalidateQuizCache(quizEvent.ID, channelCode)
 
 	eventCopy := quizEvent
 	room.SetAutoEndTimer(time.Duration(remainingMs)*time.Millisecond, func() {
@@ -376,7 +377,7 @@ func ExtendQuizTime(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	quizID, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil || quizID <= 0 {
 		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
 		return
@@ -441,6 +442,7 @@ func ExtendQuizTime(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _ = quizEvent.SetQuizJsonFileMap(quizJson)
 	_ = db.DB.Save(&quizEvent).Error
+	utils.InvalidateQuizCache(quizEvent.ID, channelCode)
 
 	sockets.PersistRoomState(quizEvent.ID, room)
 	utils.RecordAudit(user, "quiz.extend_time", "quiz_event", quizEvent.ID, map[string]any{
@@ -475,7 +477,7 @@ func AdvanceQuestion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	quizID, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil || quizID <= 0 {
 		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
 		return
@@ -546,7 +548,7 @@ func SubmitQuizAttempt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	quizID, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil || quizID <= 0 {
 		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
 		return

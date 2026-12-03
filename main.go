@@ -1,43 +1,53 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
 	"OnlineQuizSystem/api"
 	"OnlineQuizSystem/db"
 	"OnlineQuizSystem/sockets"
 	"OnlineQuizSystem/utils"
-
-	"github.com/gorilla/mux"
 )
 
 func corsMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		allowedOrigins := strings.TrimSpace(os.Getenv("CORS_ALLOWED_ORIGINS"))
-		if allowedOrigins == "" {
-			allowedOrigins = "*"
+	allowedOrigins := strings.TrimSpace(os.Getenv("CORS_ALLOWED_ORIGINS"))
+	if allowedOrigins == "" {
+		allowedOrigins = "*"
+	}
+	wildcard := allowedOrigins == "*"
+	var allowedSet map[string]struct{}
+	if !wildcard {
+		allowedSet = make(map[string]struct{})
+		for _, candidate := range strings.Split(allowedOrigins, ",") {
+			if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+				allowedSet[trimmed] = struct{}{}
+			}
 		}
+	}
 
-		origin := r.Header.Get("Origin")
-		if allowedOrigins == "*" {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-		} else if origin != "" {
-			for _, candidate := range strings.Split(allowedOrigins, ",") {
-				if strings.TrimSpace(candidate) == origin {
-					w.Header().Set("Access-Control-Allow-Origin", origin)
-					w.Header().Set("Vary", "Origin")
-					break
-				}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		if wildcard {
+			h.Set("Access-Control-Allow-Origin", "*")
+		} else if origin := r.Header.Get("Origin"); origin != "" {
+			if _, ok := allowedSet[origin]; ok {
+				h.Set("Access-Control-Allow-Origin", origin)
+				h.Set("Vary", "Origin")
 			}
 		}
 
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-		w.Header().Set("Access-Control-Max-Age", "86400")
+		h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		h.Set("Access-Control-Max-Age", "86400")
 
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -49,101 +59,131 @@ func corsMiddleware(next http.Handler) http.Handler {
 }
 
 func NewRouter() http.Handler {
-	router := mux.NewRouter()
+	utils.RefreshEnvCache()
+	mux := http.NewServeMux()
 
-	router.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		utils.WriteJSON(w, http.StatusOK, map[string]string{
-			"status": "healthy",
-			"driver": db.ActiveDriver(),
-		})
-	}).Methods("GET")
+	healthBody, _ := json.Marshal(map[string]string{
+		"status": "healthy",
+		"driver": db.ActiveDriver(),
+	})
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(healthBody)
+	})
 
 	// Auth APIs
-	router.HandleFunc("/register", api.RegisterHandler).Methods("POST")
-	router.HandleFunc("/verify-email", api.VerifyEmailHandler).Methods("POST")
-	router.HandleFunc("/login", api.LoginHandler).Methods("POST")
-	router.HandleFunc("/forgot-password", api.ForgotPasswordHandler).Methods("POST")
-	router.HandleFunc("/change-password", api.ChangePasswordHandler).Methods("POST")
+	mux.HandleFunc("POST /register", api.RegisterHandler)
+	mux.HandleFunc("POST /verify-email", api.VerifyEmailHandler)
+	mux.HandleFunc("POST /login", api.LoginHandler)
+	mux.HandleFunc("POST /forgot-password", api.ForgotPasswordHandler)
+	mux.HandleFunc("POST /change-password", api.ChangePasswordHandler)
 
 	// Current user profile
-	router.HandleFunc("/user/profile", api.RetrieveCurrentUserProfileHandler).Methods("GET")
-	router.HandleFunc("/user/profile", api.UpdateCurrentUserProfileHandler).Methods("PUT", "PATCH")
+	mux.HandleFunc("GET /user/profile", api.RetrieveCurrentUserProfileHandler)
+	mux.HandleFunc("PUT /user/profile", api.UpdateCurrentUserProfileHandler)
+	mux.HandleFunc("PATCH /user/profile", api.UpdateCurrentUserProfileHandler)
 
 	// Admin User model APIs
-	router.HandleFunc("/user/create", api.CreateUserHandler).Methods("POST")
-	router.HandleFunc("/user/list", api.RetrieveUserListHandler).Methods("GET")
-	router.HandleFunc("/user/detail", api.RetrieveUserDetailHandler).Methods("GET")
-	router.HandleFunc("/user/update", api.UpdateUserPatchHandler).Methods("PATCH")
-	router.HandleFunc("/user/delete", api.SoftDeleteUserHandler).Methods("DELETE")
+	mux.HandleFunc("POST /user/create", api.CreateUserHandler)
+	mux.HandleFunc("GET /user/list", api.RetrieveUserListHandler)
+	mux.HandleFunc("GET /user/detail", api.RetrieveUserDetailHandler)
+	mux.HandleFunc("PATCH /user/update", api.UpdateUserPatchHandler)
+	mux.HandleFunc("DELETE /user/delete", api.SoftDeleteUserHandler)
 
 	// UserDetails model APIs
-	router.HandleFunc("/user-detail/create", api.CreateUserDetailsHandler).Methods("POST")
-	router.HandleFunc("/user-detail/list", api.RetrieveUserDetailsListHandler).Methods("GET")
-	router.HandleFunc("/user-detail/detail", api.RetrieveUserDetailsDetailHandler).Methods("GET")
-	router.HandleFunc("/user-detail/update", api.UpdateUserDetailsPatchHandler).Methods("PATCH")
-	router.HandleFunc("/user-detail/delete", api.SoftDeleteUserDetailsHandler).Methods("DELETE")
+	mux.HandleFunc("POST /user-detail/create", api.CreateUserDetailsHandler)
+	mux.HandleFunc("GET /user-detail/list", api.RetrieveUserDetailsListHandler)
+	mux.HandleFunc("GET /user-detail/detail", api.RetrieveUserDetailsDetailHandler)
+	mux.HandleFunc("PATCH /user-detail/update", api.UpdateUserDetailsPatchHandler)
+	mux.HandleFunc("DELETE /user-detail/delete", api.SoftDeleteUserDetailsHandler)
 
 	// QuizEvent model APIs
-	router.HandleFunc("/quiz-event/create", api.CreateQuizEventHandler).Methods("POST")
-	router.HandleFunc("/quiz-event/list", api.RetrieveQuizEventListHandler).Methods("GET")
-	router.HandleFunc("/quiz-event/detail", api.RetrieveQuizEventDetailHandler).Methods("GET")
-	router.HandleFunc("/quiz-event/update", api.UpdateQuizEventPatchHandler).Methods("PATCH")
-	router.HandleFunc("/quiz-event/delete", api.SoftDeleteQuizEventHandler).Methods("DELETE")
+	mux.HandleFunc("POST /quiz-event/create", api.CreateQuizEventHandler)
+	mux.HandleFunc("GET /quiz-event/list", api.RetrieveQuizEventListHandler)
+	mux.HandleFunc("GET /quiz-event/detail", api.RetrieveQuizEventDetailHandler)
+	mux.HandleFunc("PATCH /quiz-event/update", api.UpdateQuizEventPatchHandler)
+	mux.HandleFunc("DELETE /quiz-event/delete", api.SoftDeleteQuizEventHandler)
 
 	// EventResult model APIs
-	router.HandleFunc("/event-result/create", api.CreateEventResultHandler).Methods("POST")
-	router.HandleFunc("/event-result/list", api.RetrieveEventResultListHandler).Methods("GET")
-	router.HandleFunc("/event-result/detail", api.RetrieveEventResultDetailHandler).Methods("GET")
-	router.HandleFunc("/event-result/update", api.UpdateEventResultPatchHandler).Methods("PATCH")
-	router.HandleFunc("/event-result/delete", api.SoftDeleteEventResultHandler).Methods("DELETE")
+	mux.HandleFunc("POST /event-result/create", api.CreateEventResultHandler)
+	mux.HandleFunc("GET /event-result/list", api.RetrieveEventResultListHandler)
+	mux.HandleFunc("GET /event-result/detail", api.RetrieveEventResultDetailHandler)
+	mux.HandleFunc("PATCH /event-result/update", api.UpdateEventResultPatchHandler)
+	mux.HandleFunc("DELETE /event-result/delete", api.SoftDeleteEventResultHandler)
 
 	// Teacher & Quiz lifecycle APIs
-	router.HandleFunc("/teacher/quiz-events", api.ListTeacherQuizEvents).Methods("GET")
-	router.HandleFunc("/quiz", api.CreateQuizEvent).Methods("POST")
-	router.HandleFunc("/quiz/join", api.JoinQuizEvent).Methods("POST")
-	router.HandleFunc("/quiz/{id}", api.GetQuizDetail).Methods("GET")
-	router.HandleFunc("/quiz/{id}", api.UpdateQuizEventFull).Methods("PUT")
-	router.HandleFunc("/quiz/{id}/clone", api.CloneQuizEvent).Methods("POST")
-	router.HandleFunc("/quiz/{id}/start", api.StartQuiz).Methods("GET", "POST")
-	router.HandleFunc("/quiz/{id}/pause", api.PauseQuiz).Methods("POST")
-	router.HandleFunc("/quiz/{id}/resume", api.ResumeQuiz).Methods("POST")
-	router.HandleFunc("/quiz/{id}/extend", api.ExtendQuizTime).Methods("POST")
-	router.HandleFunc("/quiz/{id}/advance", api.AdvanceQuestion).Methods("POST")
-	router.HandleFunc("/quiz/{id}/submit", api.SubmitQuizAttempt).Methods("POST")
-	router.HandleFunc("/quiz/{id}/settings", api.UpdateQuizSettings).Methods("PATCH")
-	router.HandleFunc("/quiz/{id}/end", api.EndQuiz).Methods("GET", "POST")
-	router.HandleFunc("/quiz/{id}/results", api.GetQuizResults).Methods("GET")
+	mux.HandleFunc("GET /teacher/quiz-events", api.ListTeacherQuizEvents)
+	mux.HandleFunc("POST /quiz", api.CreateQuizEvent)
+	mux.HandleFunc("POST /quiz/join", api.JoinQuizEvent)
+	mux.HandleFunc("GET /quiz/{id}", api.GetQuizDetail)
+	mux.HandleFunc("PUT /quiz/{id}", api.UpdateQuizEventFull)
+	mux.HandleFunc("POST /quiz/{id}/clone", api.CloneQuizEvent)
+	mux.HandleFunc("GET /quiz/{id}/start", api.StartQuiz)
+	mux.HandleFunc("POST /quiz/{id}/start", api.StartQuiz)
+	mux.HandleFunc("POST /quiz/{id}/pause", api.PauseQuiz)
+	mux.HandleFunc("POST /quiz/{id}/resume", api.ResumeQuiz)
+	mux.HandleFunc("POST /quiz/{id}/extend", api.ExtendQuizTime)
+	mux.HandleFunc("POST /quiz/{id}/advance", api.AdvanceQuestion)
+	mux.HandleFunc("POST /quiz/{id}/submit", api.SubmitQuizAttempt)
+	mux.HandleFunc("PATCH /quiz/{id}/settings", api.UpdateQuizSettings)
+	mux.HandleFunc("GET /quiz/{id}/end", api.EndQuiz)
+	mux.HandleFunc("POST /quiz/{id}/end", api.EndQuiz)
+	mux.HandleFunc("GET /quiz/{id}/results", api.GetQuizResults)
 
 	// Question Bank APIs
-	router.HandleFunc("/question-bank", api.ListQuestionBankHandler).Methods("GET")
-	router.HandleFunc("/question-bank", api.CreateQuestionBankHandler).Methods("POST")
-	router.HandleFunc("/question-bank/{id}", api.DeleteQuestionBankHandler).Methods("DELETE")
+	mux.HandleFunc("GET /question-bank", api.ListQuestionBankHandler)
+	mux.HandleFunc("POST /question-bank", api.CreateQuestionBankHandler)
+	mux.HandleFunc("DELETE /question-bank/{id}", api.DeleteQuestionBankHandler)
 
 	// Media upload & serving APIs
-	router.HandleFunc("/media/upload", api.UploadMediaHandler).Methods("POST")
-	router.HandleFunc("/media/list", api.ListMediaHandler).Methods("GET")
-	router.HandleFunc("/media/{uuid}", api.ServeMediaHandler).Methods("GET")
-	router.HandleFunc("/media/{uuid}", api.DeleteMediaHandler).Methods("DELETE")
+	mux.HandleFunc("POST /media/upload", api.UploadMediaHandler)
+	mux.HandleFunc("GET /media/list", api.ListMediaHandler)
+	mux.HandleFunc("GET /media/{uuid}", api.ServeMediaHandler)
+	mux.HandleFunc("DELETE /media/{uuid}", api.DeleteMediaHandler)
 
 	// Admin overview, live monitoring & audit logs
-	router.HandleFunc("/admin/overview", api.AdminOverviewHandler).Methods("GET")
-	router.HandleFunc("/admin/rooms/live", api.AdminLiveRoomsHandler).Methods("GET")
-	router.HandleFunc("/admin/audit-logs", api.AdminAuditLogsHandler).Methods("GET")
-	router.HandleFunc("/admin/users/{id}/activity", api.AdminUserInspectorHandler).Methods("GET")
+	mux.HandleFunc("GET /admin/overview", api.AdminOverviewHandler)
+	mux.HandleFunc("GET /admin/rooms/live", api.AdminLiveRoomsHandler)
+	mux.HandleFunc("GET /admin/audit-logs", api.AdminAuditLogsHandler)
+	mux.HandleFunc("GET /admin/users/{id}/activity", api.AdminUserInspectorHandler)
 
 	// Student APIs
-	router.HandleFunc("/student/results", api.GetStudentResults).Methods("GET")
+	mux.HandleFunc("GET /student/results", api.GetStudentResults)
 
 	// Real-time WebSocket endpoint
-	router.HandleFunc("/ws", sockets.HandleWS)
+	mux.HandleFunc("/ws", sockets.HandleWS)
 
-	return corsMiddleware(router)
+	return corsMiddleware(mux)
 }
 
 func main() {
 	db.DB = db.Init()
 	sockets.RestoreActiveRoomsFromDB()
 	addr := utils.GetServerBindAddr()
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           NewRouter(),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+
+	stopCh := make(chan os.Signal, 1)
+	signal.Notify(stopCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-stopCh
+		log.Println("Shutting down server gracefully and flushing pending room state...")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			log.Printf("HTTP server shutdown error: %v", err)
+		}
+		sockets.FlushPendingPersists()
+	}()
+
 	fmt.Printf("Quizzer-Backend server listening on %s (driver=%s)\n", addr, db.ActiveDriver())
-	log.Fatal(http.ListenAndServe(addr, NewRouter()))
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
 }

@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"sort"
+	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"OnlineQuizSystem/db"
@@ -18,11 +20,27 @@ import (
 	"gorm.io/datatypes"
 )
 
-var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool { return true },
-}
+var (
+	wsWritePool = &sync.Pool{}
+	upgrader    = websocket.Upgrader{
+		ReadBufferSize:  4096,
+		WriteBufferSize: 4096,
+		WriteBufferPool: wsWritePool,
+		CheckOrigin:     func(r *http.Request) bool { return true },
+	}
+	sessionStore = utils.NewSessionStore()
 
-var sessionStore = utils.NewSessionStore()
+	dirtyMu      sync.Mutex
+	dirtyRooms   = make(map[uint]*socManager.Room)
+	persistTimer *time.Timer
+
+	studentUpdMu       sync.Mutex
+	pendingStudentUpds = make(map[string]*time.Timer)
+)
+
+func init() {
+	socManager.GetManager().SetBeforeResetHook(FlushPendingPersists)
+}
 
 const (
 	MsgTypeAnswer           = "answer"
@@ -54,8 +72,67 @@ type PersistedRoomEnvelope struct {
 	Answers map[uint]map[int]utils.QuizAnswer `json:"answers,omitempty"`
 }
 
+func getRoomPersistInterval() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("ROOM_PERSIST_INTERVAL_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+			return time.Duration(ms) * time.Millisecond
+		}
+	}
+	return 500 * time.Millisecond
+}
+
+func ClearPendingPersist(quizEventID uint) {
+	dirtyMu.Lock()
+	delete(dirtyRooms, quizEventID)
+	dirtyMu.Unlock()
+}
+
+func SchedulePersistRoomState(quizEventID uint, room *socManager.Room) {
+	if db.DB == nil || room == nil || quizEventID == 0 || room.Ended.Load() {
+		return
+	}
+	dirtyMu.Lock()
+	dirtyRooms[quizEventID] = room
+	if persistTimer == nil {
+		persistTimer = time.AfterFunc(getRoomPersistInterval(), FlushPendingPersists)
+	}
+	dirtyMu.Unlock()
+}
+
+func FlushPendingPersists() {
+	studentUpdMu.Lock()
+	for code, tm := range pendingStudentUpds {
+		if tm != nil {
+			tm.Stop()
+		}
+		delete(pendingStudentUpds, code)
+	}
+	studentUpdMu.Unlock()
+
+	dirtyMu.Lock()
+	if persistTimer != nil {
+		persistTimer.Stop()
+		persistTimer = nil
+	}
+	if len(dirtyRooms) == 0 {
+		dirtyMu.Unlock()
+		return
+	}
+	batch := dirtyRooms
+	dirtyRooms = make(map[uint]*socManager.Room)
+	dirtyMu.Unlock()
+
+	for qid, r := range batch {
+		PersistRoomState(qid, r)
+	}
+}
+
 func PersistRoomState(quizEventID uint, room *socManager.Room) {
-	if db.DB == nil || room == nil || quizEventID == 0 {
+	dirtyMu.Lock()
+	delete(dirtyRooms, quizEventID)
+	dirtyMu.Unlock()
+
+	if db.DB == nil || room == nil || quizEventID == 0 || room.Ended.Load() {
 		return
 	}
 	env := PersistedRoomEnvelope{
@@ -132,6 +209,7 @@ func FinalizeAndBroadcastEnd(quizEvent models.QuizEvent, room *socManager.Room) 
 		room.Paused.Store(false)
 		room.CancelAutoEndTimer()
 	}
+	ClearPendingPersist(quizEvent.ID)
 
 	leaderboard, err := utils.PrepareEndQuiz(quizEvent, sessionStore)
 	if err != nil {
@@ -156,6 +234,29 @@ func FinalizeAndBroadcastEnd(quizEvent models.QuizEvent, room *socManager.Room) 
 	return leaderboard, nil
 }
 
+func scheduleStudentsUpdate(room *socManager.Room) {
+	if room == nil || room.Ended.Load() {
+		return
+	}
+	if room.ConnectedClientCount() <= 10 {
+		pushStudentsUpdate(room)
+		return
+	}
+	code := room.ID
+	studentUpdMu.Lock()
+	if _, pending := pendingStudentUpds[code]; !pending {
+		pendingStudentUpds[code] = time.AfterFunc(100*time.Millisecond, func() {
+			studentUpdMu.Lock()
+			delete(pendingStudentUpds, code)
+			studentUpdMu.Unlock()
+			if !room.Ended.Load() {
+				pushStudentsUpdate(room)
+			}
+		})
+	}
+	studentUpdMu.Unlock()
+}
+
 func PushStudentsUpdate(room *socManager.Room) {
 	pushStudentsUpdate(room)
 }
@@ -164,38 +265,19 @@ func pushStudentsUpdate(room *socManager.Room) {
 	if room == nil {
 		return
 	}
-	ids := room.GetConnectedStudentIDs()
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	infos := room.GetConnectedStudentsInfo()
+	students := make([]map[string]any, 0, len(infos))
+	joinedMap := make(map[uint]map[string]any, len(infos))
 
-	students := make([]map[string]any, 0, len(ids))
-	joinedMap := make(map[uint]map[string]any, len(ids))
-
-	if len(ids) > 0 {
-		var users []models.User
-		if err := db.DB.Preload("UserDetails").Where("id IN ?", ids).Find(&users).Error; err == nil {
-			byID := make(map[uint]models.User, len(users))
-			for _, u := range users {
-				byID[u.ID] = u
-			}
-			for _, uid := range ids {
-				u, ok := byID[uid]
-				if !ok {
-					continue
-				}
-				fullName := u.UserDetails.FullName
-				if fullName == "" {
-					fullName = u.Email
-				}
-				entry := map[string]any{
-					"id":        u.ID,
-					"email":     u.Email,
-					"full_name": fullName,
-					"user_type": u.UserType,
-				}
-				students = append(students, entry)
-				joinedMap[u.ID] = entry
-			}
+	for _, info := range infos {
+		entry := map[string]any{
+			"id":        info.ID,
+			"email":     info.Email,
+			"full_name": info.FullName,
+			"user_type": info.UserType,
 		}
+		students = append(students, entry)
+		joinedMap[info.ID] = entry
 	}
 
 	room.SendToTeacher(map[string]any{
@@ -239,12 +321,13 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var quizEvent models.QuizEvent
-	if err := db.DB.First(&quizEvent, "channel_code = ?", channelCode).Error; err != nil {
+	cachedQuiz, _, qErr := utils.GetCachedQuizByChannel(channelCode)
+	if qErr != nil || cachedQuiz == nil {
 		_ = conn.WriteJSON(map[string]string{"type": "error", "error": "QuizEvent record not found"})
 		_ = conn.Close()
 		return
 	}
+	quizEvent := cachedQuiz.QuizEvent
 
 	isHost := user.UserType == "admin" || (user.UserType == "teacher" && user.ID == room.TeacherID)
 	if !isHost {
@@ -260,18 +343,25 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	fullName := user.UserDetails.FullName
+	if fullName == "" {
+		fullName = user.Email
+	}
 	client := &socManager.Client{
 		Conn:     conn,
 		UserID:   user.ID,
 		UserType: user.UserType,
+		Email:    user.Email,
+		FullName: fullName,
 		IsHost:   isHost,
 	}
 
+	client.StartWritePump()
 	room.RegisterClient(client)
 	defer func() {
 		room.UnregisterClient(user.ID, client)
 		if !isHost && !room.Ended.Load() {
-			pushStudentsUpdate(room)
+			scheduleStudentsUpdate(room)
 		}
 	}()
 
@@ -282,12 +372,7 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
 
 	startMs, endMs := room.GetTimeBounds()
 	paused, remainingMs, _, pauseReason := room.GetPauseState()
-
-	pacingMode := "self_paced"
-	if quizJson, jsonErr := quizEvent.GetQuizJsonFileMap(); jsonErr == nil {
-		settings := utils.ExtractQuizSettings(quizJson)
-		pacingMode = settings.PacingMode
-	}
+	pacingMode := cachedQuiz.Settings.PacingMode
 
 	var savedAnswers map[int]utils.QuizAnswer
 	if !isHost {
@@ -317,28 +402,26 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pushStudentsUpdate(room)
+	scheduleStudentsUpdate(room)
 
 	if room.StartQuiz.Load() && !room.Ended.Load() {
-		if quizJson, err := quizEvent.GetQuizJsonFileMap(); err == nil {
-			payloadQuiz := quizJson
-			if !isHost {
-				payloadQuiz = utils.SanitizeQuizForStudent(quizJson)
-			}
-			_ = client.WriteJSON(map[string]any{
-				"type": MsgTypeQuizStarted,
-				"payload": map[string]any{
-					"quiz_id":                quizEvent.ID,
-					"start_time":             startMs,
-					"end_time":               endMs,
-					"paused":                 paused,
-					"remaining_ms":           remainingMs,
-					"pause_reason":           pauseReason,
-					"current_question_index": room.GetCurrentQuestion(),
-					"quiz_json":              payloadQuiz,
-				},
-			})
+		payloadQuiz := cachedQuiz.RawQuizJSON
+		if !isHost {
+			payloadQuiz = cachedQuiz.SanitizedStudentJSON
 		}
+		_ = client.WriteJSON(map[string]any{
+			"type": MsgTypeQuizStarted,
+			"payload": map[string]any{
+				"quiz_id":                quizEvent.ID,
+				"start_time":             startMs,
+				"end_time":               endMs,
+				"paused":                 paused,
+				"remaining_ms":           remainingMs,
+				"pause_reason":           pauseReason,
+				"current_question_index": room.GetCurrentQuestion(),
+				"quiz_json":              payloadQuiz,
+			},
+		})
 	}
 
 	for {
@@ -348,7 +431,9 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if err := conn.ReadJSON(&msg); err != nil {
-			log.Printf("WebSocket read closed (user %d, room %s): %v", user.ID, channelCode, err)
+			if utils.VerboseLogsEnabled() {
+				log.Printf("WebSocket read closed (user %d, room %s): %v", user.ID, channelCode, err)
+			}
 			break
 		}
 
@@ -481,7 +566,9 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
 			return
 
 		default:
-			log.Printf("Unknown WebSocket message type %q from user %d", msg.Type, user.ID)
+			if utils.VerboseLogsEnabled() {
+				log.Printf("Unknown WebSocket message type %q from user %d", msg.Type, user.ID)
+			}
 		}
 	}
 }
@@ -489,7 +576,9 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
 func handleAnswerSubmission(room *socManager.Room, client *socManager.Client, payload json.RawMessage) {
 	var answer utils.QuizAnswer
 	if err := json.Unmarshal(payload, &answer); err != nil {
-		log.Printf("Error decoding answer from user %d: %v", client.UserID, err)
+		if utils.VerboseLogsEnabled() {
+			log.Printf("Error decoding answer from user %d: %v", client.UserID, err)
+		}
 		return
 	}
 	if answer.QuestionID <= 0 {
@@ -497,9 +586,8 @@ func handleAnswerSubmission(room *socManager.Room, client *socManager.Client, pa
 	}
 	answer.Timestamp = time.Now().UnixMilli()
 
-	answeredCount := sessionStore.RecordAnswer(room.QuizEventID, client.UserID, answer)
-	answeredIDs := sessionStore.GetAnsweredQuestionIDs(room.QuizEventID)[client.UserID]
-	PersistRoomState(room.QuizEventID, room)
+	answeredCount, answeredIDs := sessionStore.RecordAnswerAndList(room.QuizEventID, client.UserID, answer)
+	SchedulePersistRoomState(room.QuizEventID, room)
 
 	_ = client.WriteJSON(map[string]any{
 		"type":           MsgTypeAnswerAck,

@@ -23,9 +23,10 @@ backend/
 ├── .env.example        # Environment configuration template (SQLite/MySQL, media upload dir)
 ├── .gitignore
 ├── README.md
+├── SCALING.md          # Benchmarks, high-scale optimizations & 100k RPS production blueprint
 ├── go.mod / go.sum
-├── main.go             # Router, CORS middleware, /health, RestoreActiveRoomsFromDB, HTTP server
-├── main_test.go        # Auth/OTP, RBAC, pause/resume, grading, question bank, recovery & WS tests
+├── main.go             # Go ServeMux router, CORS middleware, /health, RestoreActiveRoomsFromDB, HTTP server
+├── main_test.go        # Auth/OTP, RBAC, pause/resume, grading, question bank, recovery & race tests
 ├── api/
 │   ├── admin.go        # Admin overview, live room telemetry, user inspector & audit log handlers
 │   ├── api.go          # Auth, OTP, profile, audit logging & Admin CRUD handlers
@@ -34,11 +35,15 @@ backend/
 │   ├── quiz.go         # Start, Pause, Resume, Extend, Advance, Early Submit, and End handlers
 │   ├── student.go      # Room join (with passcode & host self-join guard) and student history handlers
 │   └── teacher.go      # Rich quiz CRUD/clone, settings updates, detail, and item-analysis results
-├── db/db.go            # GORM initialization (SQLite & MySQL) and AutoMigrate
+├── cmd/
+│   └── loadtest/       # Pure-Go HTTP & WebSocket stress-testing harness (cmd/loadtest/main.go)
+├── db/db.go            # GORM initialization (SQLite WAL/PRAGMAs & MySQL pooling) and AutoMigrate
 ├── models/models.go    # User, UserDetails, QuizEvent, EventResult, MediaAsset, AuditLog, QuestionBankItem
-├── socManager/         # Thread-safe room/multi-host registry, kick, pause/resume, extend & recovery state
-├── sockets/handler.go  # Authenticated WebSocket handler, matrix/integrity/announcements & finalizer
-└── utils/util.go       # JWT, bluemonday HTML sanitizer, audit writer, grading & leaderboard
+├── socManager/         # Thread-safe room/multi-host registry, buffered WS pumps & pre-encoded broadcasts
+├── sockets/handler.go  # Authenticated WebSocket handler, debounced persistence, matrix & finalizer
+└── utils/
+    ├── cache.go        # 64-shard RWMutex token/user/quiz caches + invalidation & env caching
+    └── util.go         # JWT, 64-shard SessionStore, bluemonday HTML sanitizer, audit & grading
 ```
 
 ## Quick Start
@@ -101,4 +106,14 @@ backend/
 
 ```bash
 go test -race -count=1 -v ./...
+```
+
+## Performance & Stress Testing
+
+See [SCALING.md](SCALING.md) for the full optimization audit, measured Before vs After benchmarks, and the multi-node horizontal scaling blueprint for **100,000+ RPS** production traffic.
+
+Run the built-in Go HTTP + WebSocket load generator against a running local server:
+
+```bash
+go run ./cmd/loadtest -target http://127.0.0.1:18080 -mode all -concurrency 256 -duration 10s -ws-students 500 -ws-answers 50
 ```

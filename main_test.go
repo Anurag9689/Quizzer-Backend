@@ -1291,3 +1291,167 @@ func TestPhase5LiveControlsAndRecovery(t *testing.T) {
 		t.Fatalf("expected Q1 difficulty_index 1.0, got %+v", qStats["1"])
 	}
 }
+
+func TestHighConcurrencyRoomAndCacheRace(t *testing.T) {
+	srv := setupTestServer(t)
+	client := srv.Client()
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	teacherTok, _ := registerAndLogin(t, client, srv.URL, "racet@example.com", "pass1234", "teacher", "Race Host", "")
+
+	const numStudents = 40
+	type stud struct {
+		tok string
+		uid uint
+		ws  *websocket.Conn
+	}
+	students := make([]stud, numStudents)
+	for i := 0; i < numStudents; i++ {
+		tok, uid := registerAndLogin(t, client, srv.URL, fmt.Sprintf("races%d@example.com", i), "pass1234", "student", fmt.Sprintf("Race Stud %d", i), "")
+		students[i] = stud{tok: tok, uid: uid}
+	}
+
+	// Verify auth user cache invalidation on profile update
+	st, p0, _ := doJSON(t, client, http.MethodGet, srv.URL+"/user/profile", students[0].tok, nil)
+	if st != http.StatusOK || p0["user_details"].(map[string]any)["full_name"] != "Race Stud 0" {
+		t.Fatalf("unexpected initial profile (%d): %+v", st, p0)
+	}
+	st, _, _ = doJSON(t, client, http.MethodPatch, srv.URL+"/user/profile", students[0].tok, map[string]any{
+		"full_name": "Race Stud Updated",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("profile patch failed: %d", st)
+	}
+	st, p1, _ := doJSON(t, client, http.MethodGet, srv.URL+"/user/profile", students[0].tok, nil)
+	if st != http.StatusOK || p1["user_details"].(map[string]any)["full_name"] != "Race Stud Updated" {
+		t.Fatalf("cache invalidation failed after profile patch (%d): %+v", st, p1)
+	}
+
+	st, createBody, raw := doJSON(t, client, http.MethodPost, srv.URL+"/quiz", teacherTok, map[string]any{
+		"quiz_event_name": "Race Stress Quiz",
+		"quiz_json": map[string]any{
+			"duration": 120,
+			"settings": map[string]any{
+				"allow_student_review": false,
+			},
+			"questions": []any{
+				map[string]any{"id": 1, "text": "1+1?", "type": "numeric", "points": 5, "correct_answer": 2},
+				map[string]any{"id": 2, "text": "Go?", "type": "short_answer", "points": 5, "accepted_answers": []any{"go"}},
+			},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create failed (%d): %s", st, string(raw))
+	}
+	code := createBody["channel_code"].(string)
+	quizID := int(createBody["quiz_event"].(map[string]any)["ID"].(float64))
+
+	// Verify quiz settings cache invalidation
+	st, _, _ = doJSON(t, client, http.MethodPatch, fmt.Sprintf("%s/quiz/%d/settings", srv.URL, quizID), teacherTok, map[string]any{
+		"allow_student_review": true,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("settings patch failed: %d", st)
+	}
+	st, qDetail, _ := doJSON(t, client, http.MethodGet, fmt.Sprintf("%s/quiz/%d", srv.URL, quizID), students[0].tok, nil)
+	if st != http.StatusOK || qDetail["settings"].(map[string]any)["allow_student_review"] != true {
+		t.Fatalf("quiz settings cache invalidation failed (%d): %+v", st, qDetail)
+	}
+
+	// Join & connect WebSockets
+	teacherWS := dialTestWS(t, wsBase, code, teacherTok)
+	defer teacherWS.Close()
+	go func() {
+		for {
+			if _, _, err := teacherWS.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	for i := 0; i < numStudents; i++ {
+		st, _, raw = doJSON(t, client, http.MethodPost, srv.URL+"/quiz/join", students[i].tok, map[string]any{"channel_code": code})
+		if st != http.StatusOK {
+			t.Fatalf("join failed for student %d (%d): %s", i, st, string(raw))
+		}
+		students[i].ws = dialTestWS(t, wsBase, code, students[i].tok)
+		readMsgOfType(t, students[i].ws, sockets.MsgTypeRoomJoined)
+	}
+
+	st, _, raw = doJSON(t, client, http.MethodPost, fmt.Sprintf("%s/quiz/%d/start", srv.URL, quizID), teacherTok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("start failed (%d): %s", st, string(raw))
+	}
+	for i := 0; i < numStudents; i++ {
+		readMsgOfType(t, students[i].ws, sockets.MsgTypeQuizStarted)
+	}
+
+	// Concurrently blast HTTP reads + WS answers while host announces & pauses/resumes
+	var wg sync.WaitGroup
+	for i := 0; i < numStudents; i++ {
+		wg.Add(1)
+		go func(idx int, s stud) {
+			defer wg.Done()
+			doneAck := make(chan struct{})
+			go func() {
+				defer close(doneAck)
+				acks := 0
+				for acks < 4 {
+					var frame map[string]any
+					if err := s.ws.ReadJSON(&frame); err != nil {
+						return
+					}
+					if frame["type"] == sockets.MsgTypeAnswerAck {
+						acks++
+					}
+				}
+			}()
+
+			for step := 0; step < 5; step++ {
+				if step == 2 {
+					_ = s.ws.WriteJSON(map[string]any{"type": "answer", "payload": map[string]any{"question_id": 1, "answer": 2}})
+					_ = s.ws.WriteJSON(map[string]any{"type": "answer", "payload": map[string]any{"question_id": 2, "answer": "go"}})
+					_ = s.ws.WriteJSON(map[string]any{"type": "answer", "payload": map[string]any{"question_id": 1, "answer": 2}})
+					_ = s.ws.WriteJSON(map[string]any{"type": "answer", "payload": map[string]any{"question_id": 2, "answer": "go"}})
+				}
+				req1, _ := http.NewRequest(http.MethodGet, srv.URL+"/user/profile", nil)
+				req1.Header.Set("Authorization", "Bearer "+s.tok)
+				if resp, err := client.Do(req1); err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+				}
+				req2, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/quiz/%d", srv.URL, quizID), nil)
+				req2.Header.Set("Authorization", "Bearer "+s.tok)
+				if resp, err := client.Do(req2); err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+				}
+			}
+			select {
+			case <-doneAck:
+			case <-time.After(10 * time.Second):
+				t.Errorf("student %d timed out waiting for answer_ack", idx)
+			}
+			_ = s.ws.Close()
+		}(i, students[i])
+	}
+
+	_ = teacherWS.WriteJSON(map[string]any{
+		"type":    sockets.MsgTypeAnnouncement,
+		"payload": map[string]any{"message": "Halfway check!"},
+	})
+	wg.Wait()
+
+	st, _, raw = doJSON(t, client, http.MethodPost, fmt.Sprintf("%s/quiz/%d/end", srv.URL, quizID), teacherTok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("end quiz failed (%d): %s", st, string(raw))
+	}
+
+	st, resBody, raw := doJSON(t, client, http.MethodGet, fmt.Sprintf("%s/quiz/%d/results", srv.URL, quizID), teacherTok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("results failed (%d): %s", st, string(raw))
+	}
+	if int(resBody["total_participants"].(float64)) != numStudents {
+		t.Fatalf("expected %d graded participants, got %+v", numStudents, resBody["total_participants"])
+	}
+}

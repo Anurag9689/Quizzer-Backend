@@ -35,17 +35,16 @@ func JoinQuizEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var quizEvent models.QuizEvent
-	if err := db.DB.Where("channel_code = ?", channelCode).First(&quizEvent).Error; err != nil {
-		utils.WriteError(w, http.StatusNotFound, "Quiz event not found")
+	cached, statusCode, err := utils.GetCachedQuizByChannel(channelCode)
+	if err != nil || cached == nil {
+		if statusCode == http.StatusInternalServerError {
+			utils.WriteError(w, http.StatusInternalServerError, "Quiz event configuration is unreadable: "+err.Error())
+		} else {
+			utils.WriteError(w, http.StatusNotFound, "Quiz event not found")
+		}
 		return
 	}
-
-	quizJson, err := quizEvent.GetQuizJsonFileMap()
-	if err != nil {
-		utils.WriteError(w, http.StatusInternalServerError, "Quiz event configuration is unreadable: "+err.Error())
-		return
-	}
+	quizEvent := cached.QuizEvent
 
 	manager := socManager.GetManager()
 	room, exists := manager.GetRoom(channelCode)
@@ -74,7 +73,7 @@ func JoinQuizEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	quizStatus, _ := quizJson["status"].(string)
+	quizStatus := cached.QuizStatus
 	if quizStatus == "completed" || room.Ended.Load() {
 		utils.WriteError(w, http.StatusForbidden, "Quiz has already ended")
 		return
@@ -88,17 +87,19 @@ func JoinQuizEvent(w http.ResponseWriter, r *http.Request) {
 		utils.WriteError(w, http.StatusForbidden, "Unable to join quiz room")
 		return
 	}
-	sockets.PersistRoomState(quizEvent.ID, room)
+	sockets.SchedulePersistRoomState(quizEvent.ID, room)
 
 	quizEvent.AccessPasscode = ""
 	utils.WriteJSON(w, http.StatusOK, map[string]any{
 		"status":        "joined",
 		"quiz_event":    quizEvent,
-		"quiz_json":     utils.SanitizeQuizForStudent(quizJson),
+		"quiz_json":     cached.SanitizedStudentJSON,
 		"websocket_url": utils.BuildWebSocketURL(r, channelCode),
 		"message":       "Joined the room. Connect via WebSocket and wait for the host to start.",
 	})
-	log.Printf("User %d joined quiz %d (channel %s)", user.ID, quizEvent.ID, channelCode)
+	if utils.VerboseLogsEnabled() {
+		log.Printf("User %d joined quiz %d (channel %s)", user.ID, quizEvent.ID, channelCode)
+	}
 }
 
 func GetStudentResults(w http.ResponseWriter, r *http.Request) {

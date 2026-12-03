@@ -10,7 +10,6 @@ import (
 	"OnlineQuizSystem/models"
 	"OnlineQuizSystem/utils"
 
-	"github.com/gorilla/mux"
 	"gorm.io/datatypes"
 )
 
@@ -148,7 +147,7 @@ func DeleteQuestionBankHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id, err := strconv.Atoi(mux.Vars(r)["id"])
+	id, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil || id <= 0 {
 		utils.WriteError(w, http.StatusBadRequest, "Invalid question bank ID")
 		return

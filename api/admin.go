@@ -9,8 +9,6 @@ import (
 	"OnlineQuizSystem/models"
 	"OnlineQuizSystem/socManager"
 	"OnlineQuizSystem/utils"
-
-	"github.com/gorilla/mux"
 )
 
 func AdminOverviewHandler(w http.ResponseWriter, r *http.Request) {
@@ -212,7 +210,7 @@ func AdminUserInspectorHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	userID, err := strconv.Atoi(mux.Vars(r)["id"])
+	userID, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil || userID <= 0 {
 		utils.WriteError(w, http.StatusBadRequest, "Invalid user ID")
 		return

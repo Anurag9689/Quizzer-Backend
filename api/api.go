@@ -358,6 +358,7 @@ func ChangePasswordHandler(w http.ResponseWriter, r *http.Request) {
 		utils.WriteError(w, http.StatusInternalServerError, "Failed to update password")
 		return
 	}
+	utils.InvalidateUserCache(user.ID)
 
 	utils.WriteJSON(w, http.StatusOK, map[string]string{
 		"message": "Password is successfully changed.",
@@ -443,8 +444,10 @@ func UpdateCurrentUserProfileHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	utils.InvalidateUserCache(user.ID)
+
 	var refreshed models.User
-	_ = db.DB.Preload("UserDetails").Preload("QuizEvents").Preload("EventResults").First(&refreshed, user.ID).Error
+	_ = db.DB.Preload("UserDetails").First(&refreshed, user.ID).Error
 	utils.WriteJSON(w, http.StatusOK, refreshed)
 }
 
@@ -621,6 +624,7 @@ func UpdateUserPatchHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	utils.InvalidateUserCache(uint(id))
 	utils.RecordAudit(adminUser, "admin.user_update", "user", uint(id), nil)
 	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "User updated successfully"})
 }
@@ -646,6 +650,7 @@ func SoftDeleteUserHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	utils.InvalidateUserCache(uint(id))
 	utils.RecordAudit(admin, "admin.user_delete", "user", uint(id), nil)
 	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "User soft-deleted successfully"})
 }
@@ -768,6 +773,7 @@ func UpdateUserDetailsPatchHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	utils.InvalidateUserCache(existing.UserID)
 	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "userDetails updated successfully"})
 }
 
@@ -782,9 +788,15 @@ func SoftDeleteUserDetailsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var existing models.UserDetails
+	_ = db.DB.Select("user_id").First(&existing, id).Error
+
 	if err := db.DB.Delete(&models.UserDetails{}, id).Error; err != nil {
 		utils.WriteError(w, http.StatusInternalServerError, "Failed to delete userDetail")
 		return
+	}
+	if existing.UserID > 0 {
+		utils.InvalidateUserCache(existing.UserID)
 	}
 
 	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "UserDetail soft-deleted successfully"})
@@ -933,6 +945,7 @@ func UpdateQuizEventPatchHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	utils.InvalidateQuizCache(uint(id), "")
 	utils.RecordAudit(user, "quiz_event.update", "quiz_event", uint(id), nil)
 	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "QuizEvent updated successfully"})
 }
@@ -966,6 +979,7 @@ func SoftDeleteQuizEventHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	utils.InvalidateQuizCache(uint(id), "")
 	utils.RecordAudit(user, "quiz_event.delete", "quiz_event", uint(id), nil)
 	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "QuizEvent soft-deleted successfully"})
 }

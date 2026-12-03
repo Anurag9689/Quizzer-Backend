@@ -14,8 +14,6 @@ import (
 	"OnlineQuizSystem/models"
 	"OnlineQuizSystem/socManager"
 	"OnlineQuizSystem/utils"
-
-	"github.com/gorilla/mux"
 )
 
 func generateChannelCode() string {
@@ -201,7 +199,9 @@ func CreateQuizEvent(w http.ResponseWriter, r *http.Request) {
 		"websocket_url": wsURL,
 		"message":       msg,
 	})
-	log.Printf("Created quiz event %d (status=%s, channel=%s)", newQuizEvent.ID, targetStatus, channelCode)
+	if utils.VerboseLogsEnabled() {
+		log.Printf("Created quiz event %d (status=%s, channel=%s)", newQuizEvent.ID, targetStatus, channelCode)
+	}
 }
 
 func UpdateQuizEventFull(w http.ResponseWriter, r *http.Request) {
@@ -211,7 +211,7 @@ func UpdateQuizEventFull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	quizID, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil || quizID <= 0 {
 		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
 		return
@@ -284,6 +284,7 @@ func UpdateQuizEventFull(w http.ResponseWriter, r *http.Request) {
 		utils.WriteError(w, http.StatusInternalServerError, "Failed updating quiz event")
 		return
 	}
+	utils.InvalidateQuizCache(quizEvent.ID, channelCode)
 
 	if targetStatus == "pending" && channelCode != "" {
 		if _, exists := socManager.GetManager().GetRoom(channelCode); !exists {
@@ -313,7 +314,7 @@ func CloneQuizEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	quizID, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil || quizID <= 0 {
 		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
 		return
@@ -451,28 +452,28 @@ func GetQuizDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	quizID, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil || quizID <= 0 {
 		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
 		return
 	}
 
-	var quizEvent models.QuizEvent
-	if err := db.DB.First(&quizEvent, quizID).Error; err != nil {
-		utils.WriteError(w, http.StatusNotFound, "Quiz not found")
+	cached, qStatus, qErr := utils.GetCachedQuizByID(uint(quizID))
+	if qErr != nil || cached == nil {
+		if qStatus == http.StatusInternalServerError {
+			utils.WriteError(w, http.StatusInternalServerError, "Failed to read quiz data")
+		} else {
+			utils.WriteError(w, http.StatusNotFound, "Quiz not found")
+		}
 		return
 	}
 
-	quizJson, jsonErr := quizEvent.GetQuizJsonFileMap()
-	if jsonErr != nil {
-		utils.WriteError(w, http.StatusInternalServerError, "Failed to read quiz data")
-		return
-	}
-
-	settings := utils.ExtractQuizSettings(quizJson)
+	quizEvent := cached.QuizEvent
+	settings := cached.Settings
 	isPrivileged := user.UserType == "admin" || quizEvent.UserID == user.ID
+	quizJsonPayload := cached.RawQuizJSON
 	if !isPrivileged && !(quizEvent.Status == "completed" && settings.AllowStudentReview && settings.ShowCorrectAnswers) {
-		quizJson = utils.SanitizeQuizForStudent(quizJson)
+		quizJsonPayload = cached.SanitizedStudentJSON
 	}
 
 	var roomActive bool
@@ -492,14 +493,14 @@ func GetQuizDetail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	hasPasscode := strings.TrimSpace(quizEvent.AccessPasscode) != ""
+	hasPasscode := cached.HasPasscode
 	if !isPrivileged {
 		quizEvent.AccessPasscode = ""
 	}
 
 	utils.WriteJSON(w, http.StatusOK, map[string]any{
 		"quiz_event":             quizEvent,
-		"quiz_json":              quizJson,
+		"quiz_json":              quizJsonPayload,
 		"settings":               settings,
 		"has_passcode":           hasPasscode,
 		"room_active":            roomActive,
@@ -520,7 +521,7 @@ func UpdateQuizSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	quizID, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil || quizID <= 0 {
 		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
 		return
@@ -602,6 +603,11 @@ func UpdateQuizSettings(w http.ResponseWriter, r *http.Request) {
 		utils.WriteError(w, http.StatusInternalServerError, "Failed to persist quiz settings")
 		return
 	}
+	cc := ""
+	if quizEvent.ChannelCode != nil {
+		cc = *quizEvent.ChannelCode
+	}
+	utils.InvalidateQuizCache(quizEvent.ID, cc)
 
 	utils.RecordAudit(user, "quiz.update_settings", "quiz_event", quizEvent.ID, utils.SettingsToMap(settings))
 
@@ -618,7 +624,7 @@ func GetQuizResults(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	quizID, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil || quizID <= 0 {
 		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
 		return

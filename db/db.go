@@ -4,12 +4,16 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"github.com/joho/godotenv"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 
 	"OnlineQuizSystem/models"
 )
@@ -17,10 +21,60 @@ import (
 var (
 	DB           *gorm.DB
 	activeDriver string
+
+	initHooksMu sync.Mutex
+	initHooks   []func()
 )
+
+func RegisterInitHook(fn func()) {
+	if fn == nil {
+		return
+	}
+	initHooksMu.Lock()
+	initHooks = append(initHooks, fn)
+	initHooksMu.Unlock()
+}
+
+func runInitHooks() {
+	initHooksMu.Lock()
+	hooks := append([]func(){}, initHooks...)
+	initHooksMu.Unlock()
+	for _, fn := range hooks {
+		fn()
+	}
+}
 
 func ActiveDriver() string {
 	return activeDriver
+}
+
+func envInt(key string, defVal int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return defVal
+	}
+	if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+		return n
+	}
+	return defVal
+}
+
+func resolveGormLogger() logger.Interface {
+	lvl := logger.Error
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DB_LOG_LEVEL"))) {
+	case "silent":
+		lvl = logger.Silent
+	case "warn":
+		lvl = logger.Warn
+	case "info":
+		lvl = logger.Info
+	}
+	return logger.New(log.New(os.Stdout, "\r\n", log.LstdFlags), logger.Config{
+		SlowThreshold:             500 * time.Millisecond,
+		LogLevel:                  lvl,
+		IgnoreRecordNotFoundError: true,
+		Colorful:                  false,
+	})
 }
 
 func Init() *gorm.DB {
@@ -65,6 +119,12 @@ func InitWithDSN(driver, dsn string) (*gorm.DB, error) {
 		driver = "sqlite"
 	}
 
+	gormCfg := &gorm.Config{
+		SkipDefaultTransaction: true,
+		PrepareStmt:            true,
+		Logger:                 resolveGormLogger(),
+	}
+
 	var (
 		database *gorm.DB
 		err      error
@@ -72,18 +132,39 @@ func InitWithDSN(driver, dsn string) (*gorm.DB, error) {
 
 	switch driver {
 	case "sqlite":
-		database, err = gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+		database, err = gorm.Open(sqlite.Open(dsn), gormCfg)
 		if err != nil {
 			return nil, err
 		}
 		if sqlDB, dbErr := database.DB(); dbErr == nil {
+			// Pure-Go sqlite serializes writes safely with a single connection.
 			sqlDB.SetMaxOpenConns(1)
 		}
-		database.Exec("PRAGMA foreign_keys = ON;")
+		for _, pragma := range []string{
+			"PRAGMA foreign_keys = ON;",
+			"PRAGMA journal_mode = WAL;",
+			"PRAGMA synchronous = NORMAL;",
+			"PRAGMA busy_timeout = 5000;",
+			"PRAGMA temp_store = MEMORY;",
+			"PRAGMA cache_size = -64000;",
+		} {
+			database.Exec(pragma)
+		}
 	case "mysql":
-		database, err = gorm.Open(mysql.Open(dsn), &gorm.Config{})
+		database, err = gorm.Open(mysql.Open(dsn), gormCfg)
 		if err != nil {
 			return nil, err
+		}
+		if sqlDB, dbErr := database.DB(); dbErr == nil {
+			maxOpen := envInt("DB_MAX_OPEN_CONNS", 200)
+			maxIdle := envInt("DB_MAX_IDLE_CONNS", 100)
+			if maxIdle > maxOpen {
+				maxIdle = maxOpen
+			}
+			sqlDB.SetMaxOpenConns(maxOpen)
+			sqlDB.SetMaxIdleConns(maxIdle)
+			sqlDB.SetConnMaxLifetime(5 * time.Minute)
+			sqlDB.SetConnMaxIdleTime(2 * time.Minute)
 		}
 	default:
 		return nil, fmt.Errorf("unsupported DB_DRIVER %q (expected 'sqlite' or 'mysql')", driver)
@@ -103,6 +184,7 @@ func InitWithDSN(driver, dsn string) (*gorm.DB, error) {
 
 	DB = database
 	activeDriver = driver
+	runInitHooks()
 	log.Printf("✅ Connected to %s DB & AutoMigration complete!", driver)
 	return database, nil
 }

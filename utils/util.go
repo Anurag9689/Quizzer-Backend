@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"OnlineQuizSystem/db"
 	"OnlineQuizSystem/models"
@@ -311,8 +312,12 @@ func AuthorizeToken(tokenStr string) (*models.User, int, error) {
 		return nil, http.StatusUnauthorized, errors.New("missing authentication token")
 	}
 
-	secret := os.Getenv("SECRET_KEY")
-	if secret == "" {
+	if cachedUser, ok := lookupCachedTokenAndUser(tokenStr); ok {
+		return cachedUser, http.StatusOK, nil
+	}
+
+	secret := GetSecretKeyBytes()
+	if len(secret) == 0 {
 		return nil, http.StatusInternalServerError, errors.New("server SECRET_KEY is not configured")
 	}
 
@@ -320,7 +325,7 @@ func AuthorizeToken(tokenStr string) (*models.User, int, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method")
 		}
-		return []byte(secret), nil
+		return secret, nil
 	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
 
 	if err != nil || !token.Valid {
@@ -338,11 +343,17 @@ func AuthorizeToken(tokenStr string) (*models.User, int, error) {
 	}
 	userID := uint(userIDFloat)
 
+	var expNs int64
+	if expFloat, ok := claims["exp"].(float64); ok && expFloat > 0 {
+		expNs = int64(expFloat) * int64(time.Second)
+	}
+
 	var user models.User
-	if err := db.DB.Preload("UserDetails").Preload("QuizEvents").Preload("EventResults").First(&user, userID).Error; err != nil {
+	if err := db.DB.Preload("UserDetails").First(&user, userID).Error; err != nil {
 		return nil, http.StatusUnauthorized, errors.New("user not found")
 	}
 
+	storeCachedTokenAndUser(tokenStr, user, expNs)
 	return &user, http.StatusOK, nil
 }
 
@@ -421,13 +432,27 @@ type QuizAnswer struct {
 	Timestamp  int64 `json:"timestamp"`
 }
 
+const numSessionShards = 64
+
+type sessionShard struct {
+	mu      sync.RWMutex
+	answers map[uint]map[int]QuizAnswer // userID -> questionID -> answer
+}
+
 type QuizSession struct {
-	sync.Mutex
-	Answers map[uint]map[int]QuizAnswer // userID -> questionID -> answer
+	shards [numSessionShards]sessionShard
+}
+
+func newQuizSession() *QuizSession {
+	qs := &QuizSession{}
+	for i := 0; i < numSessionShards; i++ {
+		qs.shards[i].answers = make(map[uint]map[int]QuizAnswer)
+	}
+	return qs
 }
 
 type SessionStore struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	sessions map[uint]*QuizSession
 }
 
@@ -437,25 +462,68 @@ func NewSessionStore() *SessionStore {
 	}
 }
 
-func (s *SessionStore) RecordAnswer(quizEventID uint, userID uint, ans QuizAnswer) int {
-	s.mu.Lock()
+func (s *SessionStore) getOrCreateSession(quizEventID uint) *QuizSession {
+	s.mu.RLock()
 	session, exists := s.sessions[quizEventID]
-	if !exists {
-		session = &QuizSession{
-			Answers: make(map[uint]map[int]QuizAnswer),
-		}
+	s.mu.RUnlock()
+	if exists && session != nil {
+		return session
+	}
+
+	s.mu.Lock()
+	session, exists = s.sessions[quizEventID]
+	if !exists || session == nil {
+		session = newQuizSession()
 		s.sessions[quizEventID] = session
 	}
 	s.mu.Unlock()
+	return session
+}
 
-	session.Lock()
-	defer session.Unlock()
+func (s *SessionStore) getSession(quizEventID uint) (*QuizSession, bool) {
+	s.mu.RLock()
+	session, exists := s.sessions[quizEventID]
+	s.mu.RUnlock()
+	return session, exists && session != nil
+}
 
-	if _, ok := session.Answers[userID]; !ok {
-		session.Answers[userID] = make(map[int]QuizAnswer)
+func (s *SessionStore) RecordAnswer(quizEventID uint, userID uint, ans QuizAnswer) int {
+	session := s.getOrCreateSession(quizEventID)
+	sh := &session.shards[userID&(numSessionShards-1)]
+
+	sh.mu.Lock()
+	userMap, ok := sh.answers[userID]
+	if !ok {
+		userMap = make(map[int]QuizAnswer)
+		sh.answers[userID] = userMap
 	}
-	session.Answers[userID][ans.QuestionID] = ans
-	return len(session.Answers[userID])
+	userMap[ans.QuestionID] = ans
+	count := len(userMap)
+	sh.mu.Unlock()
+	return count
+}
+
+func (s *SessionStore) RecordAnswerAndList(quizEventID uint, userID uint, ans QuizAnswer) (int, []int) {
+	session := s.getOrCreateSession(quizEventID)
+	sh := &session.shards[userID&(numSessionShards-1)]
+
+	sh.mu.Lock()
+	userMap, ok := sh.answers[userID]
+	if !ok {
+		userMap = make(map[int]QuizAnswer)
+		sh.answers[userID] = userMap
+	}
+	userMap[ans.QuestionID] = ans
+	count := len(userMap)
+	qids := make([]int, 0, count)
+	for qid, a := range userMap {
+		if !isEmptyQuizAnswerValue(a.Answer) {
+			qids = append(qids, qid)
+		}
+	}
+	sh.mu.Unlock()
+	sort.Ints(qids)
+	return count, qids
 }
 
 func (s *SessionStore) PopSession(quizEventID uint) map[uint]map[int]QuizAnswer {
@@ -470,30 +538,31 @@ func (s *SessionStore) PopSession(quizEventID uint) map[uint]map[int]QuizAnswer 
 		return map[uint]map[int]QuizAnswer{}
 	}
 
-	session.Lock()
-	defer session.Unlock()
-
-	copied := make(map[uint]map[int]QuizAnswer, len(session.Answers))
-	for uid, ansMap := range session.Answers {
-		inner := make(map[int]QuizAnswer, len(ansMap))
-		for qid, a := range ansMap {
-			inner[qid] = a
+	copied := make(map[uint]map[int]QuizAnswer)
+	for i := 0; i < numSessionShards; i++ {
+		sh := &session.shards[i]
+		sh.mu.Lock()
+		for uid, ansMap := range sh.answers {
+			inner := make(map[int]QuizAnswer, len(ansMap))
+			for qid, a := range ansMap {
+				inner[qid] = a
+			}
+			copied[uid] = inner
 		}
-		copied[uid] = inner
+		sh.mu.Unlock()
 	}
 	return copied
 }
 
 func (s *SessionStore) GetUserAnswers(quizEventID uint, userID uint) map[int]QuizAnswer {
-	s.mu.Lock()
-	session, exists := s.sessions[quizEventID]
-	s.mu.Unlock()
-	if !exists || session == nil {
+	session, exists := s.getSession(quizEventID)
+	if !exists {
 		return map[int]QuizAnswer{}
 	}
-	session.Lock()
-	defer session.Unlock()
-	ansMap, ok := session.Answers[userID]
+	sh := &session.shards[userID&(numSessionShards-1)]
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
+	ansMap, ok := sh.answers[userID]
 	if !ok {
 		return map[int]QuizAnswer{}
 	}
@@ -505,21 +574,22 @@ func (s *SessionStore) GetUserAnswers(quizEventID uint, userID uint) map[int]Qui
 }
 
 func (s *SessionStore) SnapshotSession(quizEventID uint) map[uint]map[int]QuizAnswer {
-	s.mu.Lock()
-	session, exists := s.sessions[quizEventID]
-	s.mu.Unlock()
-	if !exists || session == nil {
+	session, exists := s.getSession(quizEventID)
+	if !exists {
 		return map[uint]map[int]QuizAnswer{}
 	}
-	session.Lock()
-	defer session.Unlock()
-	copied := make(map[uint]map[int]QuizAnswer, len(session.Answers))
-	for uid, ansMap := range session.Answers {
-		inner := make(map[int]QuizAnswer, len(ansMap))
-		for qid, a := range ansMap {
-			inner[qid] = a
+	copied := make(map[uint]map[int]QuizAnswer)
+	for i := 0; i < numSessionShards; i++ {
+		sh := &session.shards[i]
+		sh.mu.RLock()
+		for uid, ansMap := range sh.answers {
+			inner := make(map[int]QuizAnswer, len(ansMap))
+			for qid, a := range ansMap {
+				inner[qid] = a
+			}
+			copied[uid] = inner
 		}
-		copied[uid] = inner
+		sh.mu.RUnlock()
 	}
 	return copied
 }
@@ -528,17 +598,16 @@ func (s *SessionStore) RestoreSession(quizEventID uint, answersByUser map[uint]m
 	if len(answersByUser) == 0 {
 		return
 	}
-	s.mu.Lock()
-	session := &QuizSession{
-		Answers: make(map[uint]map[int]QuizAnswer, len(answersByUser)),
-	}
+	session := newQuizSession()
 	for uid, ansMap := range answersByUser {
+		sh := &session.shards[uid&(numSessionShards-1)]
 		inner := make(map[int]QuizAnswer, len(ansMap))
 		for qid, a := range ansMap {
 			inner[qid] = a
 		}
-		session.Answers[uid] = inner
+		sh.answers[uid] = inner
 	}
+	s.mu.Lock()
 	s.sessions[quizEventID] = session
 	s.mu.Unlock()
 }
@@ -560,24 +629,25 @@ func isEmptyQuizAnswerValue(val any) bool {
 }
 
 func (s *SessionStore) GetAnsweredQuestionIDs(quizEventID uint) map[uint][]int {
-	s.mu.Lock()
-	session, exists := s.sessions[quizEventID]
-	s.mu.Unlock()
+	session, exists := s.getSession(quizEventID)
 	out := make(map[uint][]int)
-	if !exists || session == nil {
+	if !exists {
 		return out
 	}
-	session.Lock()
-	defer session.Unlock()
-	for uid, ansMap := range session.Answers {
-		qids := make([]int, 0, len(ansMap))
-		for qid, ans := range ansMap {
-			if !isEmptyQuizAnswerValue(ans.Answer) {
-				qids = append(qids, qid)
+	for i := 0; i < numSessionShards; i++ {
+		sh := &session.shards[i]
+		sh.mu.RLock()
+		for uid, ansMap := range sh.answers {
+			qids := make([]int, 0, len(ansMap))
+			for qid, ans := range ansMap {
+				if !isEmptyQuizAnswerValue(ans.Answer) {
+					qids = append(qids, qid)
+				}
 			}
+			sort.Ints(qids)
+			out[uid] = qids
 		}
-		sort.Ints(qids)
-		out[uid] = qids
+		sh.mu.RUnlock()
 	}
 	return out
 }
@@ -629,9 +699,11 @@ func PrepareEndQuiz(quizEvent models.QuizEvent, store *SessionStore) ([]Leaderbo
 		"quiz_json_file":  quizEvent.QuizJsonFile,
 		"room_state_json": nil,
 	}).Error; err != nil {
+		InvalidateQuizCache(quizEvent.ID, channelCode)
 		return leaderboard, err
 	}
 
+	InvalidateQuizCache(quizEvent.ID, channelCode)
 	return leaderboard, nil
 }
 

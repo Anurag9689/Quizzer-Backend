@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gorm.io/datatypes"
@@ -99,10 +100,31 @@ type QuestionBankItem struct {
 	QuestionJSON *datatypes.JSON `json:"question_json"`
 }
 
+var (
+	quizFileCacheMu    sync.RWMutex
+	quizFileBytesCache = make(map[string][]byte)
+)
+
+func ClearQuizFileCache() {
+	quizFileCacheMu.Lock()
+	quizFileBytesCache = make(map[string][]byte)
+	quizFileCacheMu.Unlock()
+}
+
 func (quizEvent *QuizEvent) GetQuizJsonFileMap() (map[string]any, error) {
-	fileData, err := os.ReadFile(quizEvent.QuizJsonFile)
-	if err != nil {
-		return nil, err
+	quizFileCacheMu.RLock()
+	fileData, ok := quizFileBytesCache[quizEvent.QuizJsonFile]
+	quizFileCacheMu.RUnlock()
+
+	if !ok {
+		var err error
+		fileData, err = os.ReadFile(quizEvent.QuizJsonFile)
+		if err != nil {
+			return nil, err
+		}
+		quizFileCacheMu.Lock()
+		quizFileBytesCache[quizEvent.QuizJsonFile] = fileData
+		quizFileCacheMu.Unlock()
 	}
 
 	var data map[string]any
@@ -143,6 +165,10 @@ func (quizEvent *QuizEvent) SetQuizJsonFileMap(dataMap map[string]any) (*string,
 	if err := os.WriteFile(quizJsonFile, jsonData, 0644); err != nil {
 		return nil, err
 	}
+
+	quizFileCacheMu.Lock()
+	quizFileBytesCache[quizJsonFile] = jsonData
+	quizFileCacheMu.Unlock()
 
 	quizEvent.QuizJsonFile = quizJsonFile
 	return &quizJsonFile, nil
