@@ -15,11 +15,13 @@ import (
 	"time"
 
 	"OnlineQuizSystem/db"
+	"OnlineQuizSystem/models"
 	"OnlineQuizSystem/socManager"
 	"OnlineQuizSystem/sockets"
 	"OnlineQuizSystem/utils"
 
 	"github.com/gorilla/websocket"
+	"gorm.io/datatypes"
 )
 
 func setupTestServer(t *testing.T) *httptest.Server {
@@ -913,4 +915,102 @@ func TestMediaUploadServeAndSVGSafety(t *testing.T) {
 		t.Fatalf("expected 404 after delete, got %d", afterDel.StatusCode)
 	}
 	afterDel.Body.Close()
+}
+
+func TestLegacyEventResultReviewFallback(t *testing.T) {
+	srv := setupTestServer(t)
+	client := srv.Client()
+
+	teacherTok, _ := registerAndLogin(t, client, srv.URL, "legacyteach@example.com", "pass1234", "teacher", "Legacy Teach", "")
+	sTok, sID := registerAndLogin(t, client, srv.URL, "legacystud@example.com", "pass1234", "student", "Legacy Stud", "")
+
+	st, createBody, raw := doJSON(t, client, http.MethodPost, srv.URL+"/quiz", teacherTok, map[string]any{
+		"quiz_event_name": "Legacy Graded Quiz",
+		"quiz_json": map[string]any{
+			"duration": 60,
+			"settings": map[string]any{
+				"allow_student_review": true,
+				"show_correct_answers": true,
+				"show_explanations":    true,
+			},
+			"questions": []any{
+				map[string]any{
+					"id": 1, "text": "Capital of France?", "type": "mcq", "points": 5,
+					"options": []any{
+						map[string]any{"option": "London", "correct": false},
+						map[string]any{"option": "Paris", "correct": true},
+					},
+				},
+				map[string]any{
+					"id": 2, "text": "3 * 3?", "type": "numeric", "points": 4, "correct_answer": 9,
+				},
+			},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create quiz failed (%d): %s", st, string(raw))
+	}
+	quizID := uint(createBody["quiz_event"].(map[string]any)["ID"].(float64))
+
+	// Insert legacy EventResult lacking student_answer, correct_answer, and unanswered in question_breakdown
+	legacyExtraBytes, _ := json.Marshal(map[string]any{
+		"answers": map[string]any{
+			"1": map[string]any{"question_id": 1, "answer": []string{"Paris"}, "timestamp": 12000},
+		},
+		"correct_count":   1,
+		"wrong_count":     1,
+		"total_questions": 2,
+		"question_breakdown": []any{
+			map[string]any{
+				"question_id":     1,
+				"text":            "Capital of France?",
+				"type":            "mcq",
+				"correct":         true,
+				"points_earned":   5,
+				"points_possible": 5,
+			},
+			map[string]any{
+				"question_id":     2,
+				"text":            "3 * 3?",
+				"type":            "numeric",
+				"correct":         false,
+				"points_earned":   0,
+				"points_possible": 4,
+			},
+		},
+	})
+	legacyJSON := datatypes.JSON(legacyExtraBytes)
+	if err := db.DB.Create(&models.EventResult{
+		UserID:        sID,
+		QuizEventID:   quizID,
+		ExpScore:      5,
+		ExtraInfoJson: &legacyJSON,
+	}).Error; err != nil {
+		t.Fatalf("seed legacy result failed: %v", err)
+	}
+
+	st, resBody, raw := doJSON(t, client, http.MethodGet, fmt.Sprintf("%s/quiz/%d/results", srv.URL, quizID), sTok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /quiz/{id}/results failed (%d): %s", st, string(raw))
+	}
+	revList, ok := resBody["my_review"].([]any)
+	if !ok || len(revList) != 2 {
+		t.Fatalf("expected 2 review items, got %s", string(raw))
+	}
+
+	q1 := revList[0].(map[string]any)
+	if q1["unanswered"] != false || q1["student_answer"] == nil || q1["correct_answer"] == nil {
+		t.Fatalf("q1 legacy backfill failed: %+v", q1)
+	}
+	if sArr := q1["student_answer"].([]any); len(sArr) != 1 || sArr[0] != "Paris" {
+		t.Fatalf("expected student_answer ['Paris'], got %+v", q1["student_answer"])
+	}
+	if cArr := q1["correct_answer"].([]any); len(cArr) != 1 || cArr[0] != "Paris" {
+		t.Fatalf("expected correct_answer ['Paris'], got %+v", q1["correct_answer"])
+	}
+
+	q2 := revList[1].(map[string]any)
+	if q2["unanswered"] != true || int(q2["correct_answer"].(float64)) != 9 {
+		t.Fatalf("q2 legacy backfill failed (expected unanswered=true & correct_answer=9): %+v", q2)
+	}
 }

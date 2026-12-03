@@ -449,12 +449,15 @@ func GetQuizResults(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	totalParticipants := len(leaderboard)
+
 	var myReview []map[string]any
 	if allowReview {
 		for _, entry := range leaderboard {
 			if entry.UserID != targetStudentID {
 				continue
 			}
+			rawAnswersMap, _ := entry.ExtraInfoJson["answers"].(map[string]any)
 			if breakdown, ok := entry.ExtraInfoJson["question_breakdown"].([]any); ok {
 				myReview = make([]map[string]any, 0, len(breakdown))
 				for _, rawItem := range breakdown {
@@ -466,15 +469,64 @@ func GetQuizResults(w http.ResponseWriter, r *http.Request) {
 					qID := int(qIDFloat)
 					qMeta := questionMeta[qID]
 
+					studentAnswer := item["student_answer"]
+					if studentAnswer == nil && rawAnswersMap != nil {
+						if ansObj, ok := rawAnswersMap[strconv.Itoa(qID)].(map[string]any); ok {
+							studentAnswer = ansObj["answer"]
+						}
+					}
+
+					unanswered := false
+					if unVal, hasUn := item["unanswered"].(bool); hasUn {
+						unanswered = unVal
+					} else {
+						unanswered = studentAnswer == nil
+						if !unanswered {
+							if sArr, ok := studentAnswer.([]any); ok && len(sArr) == 0 {
+								unanswered = true
+							} else if sStrArr, ok := studentAnswer.([]string); ok && len(sStrArr) == 0 {
+								unanswered = true
+							} else if strVal, ok := studentAnswer.(string); ok && strings.TrimSpace(strVal) == "" {
+								unanswered = true
+							}
+						}
+					}
+
+					qType := strings.TrimSpace(strings.ToLower(fmt.Sprint(item["type"])))
+					if qType == "" && qMeta != nil {
+						qType = strings.TrimSpace(strings.ToLower(fmt.Sprint(qMeta["type"])))
+					}
+
+					correctAnswer := item["correct_answer"]
+					if correctAnswer == nil && qMeta != nil {
+						if qType == "numeric" {
+							correctAnswer = qMeta["correct_answer"]
+						} else if opts, ok := qMeta["options"].([]any); ok {
+							correctList := make([]string, 0)
+							for _, rawOpt := range opts {
+								if optMap, ok := rawOpt.(map[string]any); ok {
+									if isCorr, _ := optMap["correct"].(bool); isCorr {
+										if txt, ok := optMap["option"].(string); ok && strings.TrimSpace(txt) != "" {
+											correctList = append(correctList, txt)
+										}
+									}
+								}
+							}
+							if len(correctList) > 0 {
+								correctAnswer = correctList
+							}
+						}
+					}
+
 					reviewRow := map[string]any{
 						"question_id":     qID,
 						"text":            item["text"],
 						"type":            item["type"],
 						"correct":         item["correct"],
-						"unanswered":      item["unanswered"],
+						"unanswered":      unanswered,
 						"points_earned":   item["points_earned"],
 						"points_possible": item["points_possible"],
-						"student_answer":  item["student_answer"],
+						"student_answer":  studentAnswer,
 						"time_taken_sec":  item["time_taken_sec"],
 					}
 					if qMeta != nil {
@@ -509,7 +561,7 @@ func GetQuizResults(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 					if showAnswers {
-						reviewRow["correct_answer"] = item["correct_answer"]
+						reviewRow["correct_answer"] = correctAnswer
 					}
 					myReview = append(myReview, reviewRow)
 				}
@@ -535,7 +587,7 @@ func GetQuizResults(w http.ResponseWriter, r *http.Request) {
 	utils.WriteJSON(w, http.StatusOK, map[string]any{
 		"quiz_event":            quizEvent,
 		"leaderboard":           leaderboard,
-		"total_participants":    len(leaderboard),
+		"total_participants":    totalParticipants,
 		"average_score":         avgScore,
 		"highest_score":         highestScore,
 		"total_possible_points": totalPossiblePoints,
