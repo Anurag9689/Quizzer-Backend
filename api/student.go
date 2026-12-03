@@ -9,6 +9,7 @@ import (
 	"OnlineQuizSystem/db"
 	"OnlineQuizSystem/models"
 	"OnlineQuizSystem/socManager"
+	"OnlineQuizSystem/sockets"
 	"OnlineQuizSystem/utils"
 )
 
@@ -21,6 +22,7 @@ func JoinQuizEvent(w http.ResponseWriter, r *http.Request) {
 
 	var req struct {
 		ChannelCode string `json:"channel_code"`
+		Passcode    string `json:"passcode"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		utils.WriteError(w, http.StatusBadRequest, "Invalid request body")
@@ -62,8 +64,17 @@ func JoinQuizEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	quizStatus, _ := quizJson["status"].(string)
 	isRejoin := room.IsParticipant(user.ID)
+	if quizEvent.AccessPasscode != "" && !isRejoin && strings.TrimSpace(req.Passcode) != quizEvent.AccessPasscode {
+		utils.WriteJSON(w, http.StatusForbidden, map[string]any{
+			"error":             "Valid room passcode is required",
+			"message":           "Valid room passcode is required",
+			"passcode_required": true,
+		})
+		return
+	}
+
+	quizStatus, _ := quizJson["status"].(string)
 	if quizStatus == "completed" || room.Ended.Load() {
 		utils.WriteError(w, http.StatusForbidden, "Quiz has already ended")
 		return
@@ -77,7 +88,9 @@ func JoinQuizEvent(w http.ResponseWriter, r *http.Request) {
 		utils.WriteError(w, http.StatusForbidden, "Unable to join quiz room")
 		return
 	}
+	sockets.PersistRoomState(quizEvent.ID, room)
 
+	quizEvent.AccessPasscode = ""
 	utils.WriteJSON(w, http.StatusOK, map[string]any{
 		"status":        "joined",
 		"quiz_event":    quizEvent,

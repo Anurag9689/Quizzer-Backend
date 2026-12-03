@@ -38,23 +38,42 @@ func (c *Client) Close() error {
 }
 
 type Room struct {
-	ID             string
-	QuizEventID    uint
-	TeacherID      uint
-	EventStartTime int64
-	EventEndTime   int64
-	PausedAtMs     int64
-	RemainingMs    int64
-	TotalPausedMs  int64
-	PauseReason    string
-	StartQuiz      atomic.Bool
-	Paused         atomic.Bool
-	Ended          atomic.Bool
-	Clients        map[uint]*Client
-	Participants   map[uint]bool
-	Kicked         map[uint]bool
-	autoEndTimer   *time.Timer
-	mu             sync.RWMutex
+	ID                 string
+	QuizEventID        uint
+	TeacherID          uint
+	EventStartTime     int64
+	EventEndTime       int64
+	PausedAtMs         int64
+	RemainingMs        int64
+	TotalPausedMs      int64
+	PauseReason        string
+	CurrentQuestionIdx int
+	StartQuiz          atomic.Bool
+	Paused             atomic.Bool
+	Ended              atomic.Bool
+	Clients            map[uint]*Client
+	Participants       map[uint]bool
+	Kicked             map[uint]bool
+	Submitted          map[uint]bool
+	Violations         map[uint]int
+	autoEndTimer       *time.Timer
+	mu                 sync.RWMutex
+}
+
+type RoomPersistentState struct {
+	StartQuiz          bool         `json:"start_quiz"`
+	Paused             bool         `json:"paused"`
+	EventStartTime     int64        `json:"event_start_time"`
+	EventEndTime       int64        `json:"event_end_time"`
+	PausedAtMs         int64        `json:"paused_at_ms"`
+	RemainingMs        int64        `json:"remaining_ms"`
+	TotalPausedMs      int64        `json:"total_paused_ms"`
+	PauseReason        string       `json:"pause_reason,omitempty"`
+	CurrentQuestionIdx int          `json:"current_question_idx"`
+	Participants       []uint       `json:"participants,omitempty"`
+	Kicked             []uint       `json:"kicked,omitempty"`
+	Submitted          []uint       `json:"submitted,omitempty"`
+	Violations         map[uint]int `json:"violations,omitempty"`
 }
 
 type RoomSnapshot struct {
@@ -95,6 +114,8 @@ func (m *Manager) CreateRoom(quizEventID uint, channelCode string, teacherID uin
 		Clients:      make(map[uint]*Client),
 		Participants: make(map[uint]bool),
 		Kicked:       make(map[uint]bool),
+		Submitted:    make(map[uint]bool),
+		Violations:   make(map[uint]int),
 	}
 
 	m.mu.Lock()
@@ -104,6 +125,37 @@ func (m *Manager) CreateRoom(quizEventID uint, channelCode string, teacherID uin
 	m.Rooms[channelCode] = room
 	m.mu.Unlock()
 
+	return room
+}
+
+func (m *Manager) RestoreRoomFromState(quizEventID uint, channelCode string, teacherID uint, state RoomPersistentState) *Room {
+	room := m.CreateRoom(quizEventID, channelCode, teacherID)
+	room.mu.Lock()
+	defer room.mu.Unlock()
+
+	room.StartQuiz.Store(state.StartQuiz)
+	room.Paused.Store(state.Paused)
+	room.EventStartTime = state.EventStartTime
+	room.EventEndTime = state.EventEndTime
+	room.PausedAtMs = state.PausedAtMs
+	room.RemainingMs = state.RemainingMs
+	room.TotalPausedMs = state.TotalPausedMs
+	room.PauseReason = state.PauseReason
+	room.CurrentQuestionIdx = state.CurrentQuestionIdx
+
+	for _, uid := range state.Participants {
+		room.Participants[uid] = true
+	}
+	for _, uid := range state.Kicked {
+		room.Kicked[uid] = true
+		delete(room.Participants, uid)
+	}
+	for _, uid := range state.Submitted {
+		room.Submitted[uid] = true
+	}
+	for uid, cnt := range state.Violations {
+		room.Violations[uid] = cnt
+	}
 	return room
 }
 
@@ -350,6 +402,138 @@ func (r *Room) GetPauseState() (paused bool, remainingMs int64, totalPausedMs in
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.Paused.Load(), r.RemainingMs, r.TotalPausedMs, r.PauseReason
+}
+
+func (r *Room) Extend(extraSeconds int64) (newEndMs int64, remainingMs int64, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.StartQuiz.Load() || r.Ended.Load() || extraSeconds <= 0 {
+		return 0, 0, false
+	}
+	deltaMs := extraSeconds * 1000
+	if r.Paused.Load() {
+		if r.RemainingMs < 0 {
+			r.RemainingMs = 0
+		}
+		r.RemainingMs += deltaMs
+		return r.EventEndTime, r.RemainingMs, true
+	}
+	nowMs := time.Now().UnixMilli()
+	base := r.EventEndTime
+	if base < nowMs {
+		base = nowMs
+	}
+	r.EventEndTime = base + deltaMs
+	return r.EventEndTime, r.EventEndTime - nowMs, true
+}
+
+func (r *Room) MarkSubmitted(userID uint) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.Participants[userID] || r.Kicked[userID] {
+		return false
+	}
+	if r.Submitted == nil {
+		r.Submitted = make(map[uint]bool)
+	}
+	r.Submitted[userID] = true
+	return true
+}
+
+func (r *Room) IsSubmitted(userID uint) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.Submitted[userID]
+}
+
+func (r *Room) GetSubmittedIDs() []uint {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	ids := make([]uint, 0, len(r.Submitted))
+	for uid, ok := range r.Submitted {
+		if ok {
+			ids = append(ids, uid)
+		}
+	}
+	return ids
+}
+
+func (r *Room) RecordViolation(userID uint) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.Violations == nil {
+		r.Violations = make(map[uint]int)
+	}
+	r.Violations[userID]++
+	return r.Violations[userID]
+}
+
+func (r *Room) GetViolations() map[uint]int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	copied := make(map[uint]int, len(r.Violations))
+	for uid, cnt := range r.Violations {
+		copied[uid] = cnt
+	}
+	return copied
+}
+
+func (r *Room) SetCurrentQuestion(idx int) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if idx < 0 {
+		idx = 0
+	}
+	r.CurrentQuestionIdx = idx
+	return r.CurrentQuestionIdx
+}
+
+func (r *Room) GetCurrentQuestion() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.CurrentQuestionIdx
+}
+
+func (r *Room) ExportPersistentState() RoomPersistentState {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	participants := make([]uint, 0, len(r.Participants))
+	for uid, ok := range r.Participants {
+		if ok {
+			participants = append(participants, uid)
+		}
+	}
+	kicked := make([]uint, 0, len(r.Kicked))
+	for uid, ok := range r.Kicked {
+		if ok {
+			kicked = append(kicked, uid)
+		}
+	}
+	submitted := make([]uint, 0, len(r.Submitted))
+	for uid, ok := range r.Submitted {
+		if ok {
+			submitted = append(submitted, uid)
+		}
+	}
+	violations := make(map[uint]int, len(r.Violations))
+	for uid, cnt := range r.Violations {
+		violations[uid] = cnt
+	}
+	return RoomPersistentState{
+		StartQuiz:          r.StartQuiz.Load(),
+		Paused:             r.Paused.Load(),
+		EventStartTime:     r.EventStartTime,
+		EventEndTime:       r.EventEndTime,
+		PausedAtMs:         r.PausedAtMs,
+		RemainingMs:        r.RemainingMs,
+		TotalPausedMs:      r.TotalPausedMs,
+		PauseReason:        r.PauseReason,
+		CurrentQuestionIdx: r.CurrentQuestionIdx,
+		Participants:       participants,
+		Kicked:             kicked,
+		Submitted:          submitted,
+		Violations:         violations,
+	}
 }
 
 func (r *Room) sendToClients(targets []*Client, message any) {

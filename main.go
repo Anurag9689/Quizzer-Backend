@@ -102,12 +102,22 @@ func NewRouter() http.Handler {
 	router.HandleFunc("/quiz", api.CreateQuizEvent).Methods("POST")
 	router.HandleFunc("/quiz/join", api.JoinQuizEvent).Methods("POST")
 	router.HandleFunc("/quiz/{id}", api.GetQuizDetail).Methods("GET")
+	router.HandleFunc("/quiz/{id}", api.UpdateQuizEventFull).Methods("PUT")
+	router.HandleFunc("/quiz/{id}/clone", api.CloneQuizEvent).Methods("POST")
 	router.HandleFunc("/quiz/{id}/start", api.StartQuiz).Methods("GET", "POST")
 	router.HandleFunc("/quiz/{id}/pause", api.PauseQuiz).Methods("POST")
 	router.HandleFunc("/quiz/{id}/resume", api.ResumeQuiz).Methods("POST")
+	router.HandleFunc("/quiz/{id}/extend", api.ExtendQuizTime).Methods("POST")
+	router.HandleFunc("/quiz/{id}/advance", api.AdvanceQuestion).Methods("POST")
+	router.HandleFunc("/quiz/{id}/submit", api.SubmitQuizAttempt).Methods("POST")
 	router.HandleFunc("/quiz/{id}/settings", api.UpdateQuizSettings).Methods("PATCH")
 	router.HandleFunc("/quiz/{id}/end", api.EndQuiz).Methods("GET", "POST")
 	router.HandleFunc("/quiz/{id}/results", api.GetQuizResults).Methods("GET")
+
+	// Question Bank APIs
+	router.HandleFunc("/question-bank", api.ListQuestionBankHandler).Methods("GET")
+	router.HandleFunc("/question-bank", api.CreateQuestionBankHandler).Methods("POST")
+	router.HandleFunc("/question-bank/{id}", api.DeleteQuestionBankHandler).Methods("DELETE")
 
 	// Media upload & serving APIs
 	router.HandleFunc("/media/upload", api.UploadMediaHandler).Methods("POST")
@@ -132,6 +142,7 @@ func NewRouter() http.Handler {
 
 func main() {
 	db.DB = db.Init()
+	sockets.RestoreActiveRoomsFromDB()
 	addr := utils.GetServerBindAddr()
 	fmt.Printf("Quizzer-Backend server listening on %s (driver=%s)\n", addr, db.ActiveDriver())
 	log.Fatal(http.ListenAndServe(addr, NewRouter()))

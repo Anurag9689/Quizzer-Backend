@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,46 +22,36 @@ func generateChannelCode() string {
 	return strconv.FormatInt(time.Now().UnixNano(), 36)
 }
 
-func CreateQuizEvent(w http.ResponseWriter, r *http.Request) {
-	user, status, err := utils.AuthorizeUser(r)
-	if err != nil {
-		utils.WriteError(w, status, err.Error())
-		return
+func parseOptionalScheduledAt(raw string) *time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
 	}
+	layouts := []string{
+		time.RFC3339,
+		"2006-01-02T15:04",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			return &t
+		}
+	}
+	return nil
+}
 
-	if user.UserType != "admin" && user.UserType != "teacher" {
-		utils.WriteError(w, http.StatusForbidden, "Unauthorized: Only admins & teachers can create QuizEvent")
-		return
+func sanitizeAndNormalizeQuizJSON(quizJson map[string]any, status string) (int, error) {
+	if quizJson == nil {
+		return http.StatusBadRequest, fmt.Errorf("quiz_json is required")
 	}
-
-	var reqBody struct {
-		QuizEventName string         `json:"quiz_event_name"`
-		QuizJson      map[string]any `json:"quiz_json"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		utils.WriteError(w, http.StatusBadRequest, "Invalid request body")
-		return
-	}
-
-	reqBody.QuizEventName = strings.TrimSpace(reqBody.QuizEventName)
-	if reqBody.QuizEventName == "" {
-		utils.WriteError(w, http.StatusBadRequest, "quiz_event_name is required")
-		return
-	}
-	if reqBody.QuizJson == nil {
-		utils.WriteError(w, http.StatusBadRequest, "quiz_json is required")
-		return
-	}
-	questions, ok := reqBody.QuizJson["questions"].([]any)
+	questions, ok := quizJson["questions"].([]any)
 	if !ok || len(questions) == 0 {
-		utils.WriteError(w, http.StatusBadRequest, "quiz_json.questions must be a non-empty array")
-		return
+		return http.StatusBadRequest, fmt.Errorf("quiz_json.questions must be a non-empty array")
 	}
-	dur, ok := reqBody.QuizJson["duration"].(float64)
+	dur, ok := quizJson["duration"].(float64)
 	if !ok || dur <= 0 {
-		utils.WriteError(w, http.StatusBadRequest, "quiz_json.duration must be a positive number (seconds)")
-		return
+		return http.StatusBadRequest, fmt.Errorf("quiz_json.duration must be a positive number (seconds)")
 	}
 
 	for idx, q := range questions {
@@ -107,20 +98,76 @@ func CreateQuizEvent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	settings := utils.ExtractQuizSettings(reqBody.QuizJson)
-	reqBody.QuizJson["settings"] = utils.SettingsToMap(settings)
+	settings := utils.ExtractQuizSettings(quizJson)
+	quizJson["settings"] = utils.SettingsToMap(settings)
+	quizJson["status"] = status
+	return http.StatusOK, nil
+}
 
-	if st, ok := reqBody.QuizJson["status"].(string); !ok || strings.TrimSpace(st) == "" {
-		reqBody.QuizJson["status"] = "pending"
+func CreateQuizEvent(w http.ResponseWriter, r *http.Request) {
+	user, status, err := utils.AuthorizeUser(r)
+	if err != nil {
+		utils.WriteError(w, status, err.Error())
+		return
 	}
 
-	channelCode := generateChannelCode()
+	if user.UserType != "admin" && user.UserType != "teacher" {
+		utils.WriteError(w, http.StatusForbidden, "Unauthorized: Only admins & teachers can create QuizEvent")
+		return
+	}
+
+	var reqBody struct {
+		QuizEventName    string         `json:"quiz_event_name"`
+		Status           string         `json:"status"`
+		Course           string         `json:"course"`
+		Tags             string         `json:"tags"`
+		AccessPasscode   string         `json:"access_passcode"`
+		ScheduledStartAt string         `json:"scheduled_start_at"`
+		QuizJson         map[string]any `json:"quiz_json"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+
+	reqBody.QuizEventName = strings.TrimSpace(reqBody.QuizEventName)
+	if reqBody.QuizEventName == "" {
+		utils.WriteError(w, http.StatusBadRequest, "quiz_event_name is required")
+		return
+	}
+
+	targetStatus := strings.TrimSpace(strings.ToLower(reqBody.Status))
+	if targetStatus == "" {
+		if jSt, ok := reqBody.QuizJson["status"].(string); ok {
+			targetStatus = strings.TrimSpace(strings.ToLower(jSt))
+		}
+	}
+	if targetStatus != "draft" {
+		targetStatus = "pending"
+	}
+
+	if code, valErr := sanitizeAndNormalizeQuizJSON(reqBody.QuizJson, targetStatus); valErr != nil {
+		utils.WriteError(w, code, valErr.Error())
+		return
+	}
+
+	var channelPtr *string
+	channelCode := ""
+	if targetStatus != "draft" {
+		channelCode = generateChannelCode()
+		channelPtr = &channelCode
+	}
 
 	newQuizEvent := models.QuizEvent{
-		QuizEventName: reqBody.QuizEventName,
-		ChannelCode:   &channelCode,
-		Status:        "pending",
-		UserID:        user.ID,
+		QuizEventName:    reqBody.QuizEventName,
+		ChannelCode:      channelPtr,
+		Status:           targetStatus,
+		Course:           strings.TrimSpace(reqBody.Course),
+		Tags:             strings.TrimSpace(reqBody.Tags),
+		AccessPasscode:   strings.TrimSpace(reqBody.AccessPasscode),
+		ScheduledStartAt: parseOptionalScheduledAt(reqBody.ScheduledStartAt),
+		UserID:           user.ID,
 	}
 
 	if _, err := newQuizEvent.SetQuizJsonFileMap(reqBody.QuizJson); err != nil {
@@ -133,19 +180,200 @@ func CreateQuizEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	socManager.GetManager().CreateRoom(newQuizEvent.ID, channelCode, user.ID)
+	wsURL := ""
+	msg := "Quiz saved as draft. Edit and publish when ready to open a host room."
+	if targetStatus != "draft" && channelCode != "" {
+		socManager.GetManager().CreateRoom(newQuizEvent.ID, channelCode, user.ID)
+		wsURL = utils.BuildWebSocketURL(r, channelCode)
+		msg = "Room created. Join as host and start the quiz event when ready."
+	}
+
 	utils.RecordAudit(user, "quiz.create", "quiz_event", newQuizEvent.ID, map[string]any{
+		"status":       targetStatus,
 		"channel_code": channelCode,
+		"course":       newQuizEvent.Course,
 	})
 
 	utils.WriteJSON(w, http.StatusCreated, map[string]any{
 		"channel_code":  channelCode,
-		"status":        "created",
+		"status":        targetStatus,
 		"quiz_event":    newQuizEvent,
-		"websocket_url": utils.BuildWebSocketURL(r, channelCode),
-		"message":       "Room created. Join as host and start the quiz event when ready.",
+		"websocket_url": wsURL,
+		"message":       msg,
 	})
-	log.Printf("Created quiz event %d with channel code %s", newQuizEvent.ID, channelCode)
+	log.Printf("Created quiz event %d (status=%s, channel=%s)", newQuizEvent.ID, targetStatus, channelCode)
+}
+
+func UpdateQuizEventFull(w http.ResponseWriter, r *http.Request) {
+	user, status, err := utils.AuthorizeUser(r)
+	if err != nil {
+		utils.WriteError(w, status, err.Error())
+		return
+	}
+
+	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	if err != nil || quizID <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
+		return
+	}
+
+	var quizEvent models.QuizEvent
+	if err := db.DB.First(&quizEvent, quizID).Error; err != nil {
+		utils.WriteError(w, http.StatusNotFound, "Quiz not found")
+		return
+	}
+	if quizEvent.UserID != user.ID && user.UserType != "admin" {
+		utils.WriteError(w, http.StatusForbidden, "Forbidden: you did not create this event")
+		return
+	}
+	if quizEvent.Status != "draft" && quizEvent.Status != "pending" {
+		utils.WriteError(w, http.StatusBadRequest, "Only draft or pending quizzes can be edited")
+		return
+	}
+
+	var reqBody struct {
+		QuizEventName    string         `json:"quiz_event_name"`
+		Status           string         `json:"status"`
+		Publish          bool           `json:"publish"`
+		Course           string         `json:"course"`
+		Tags             string         `json:"tags"`
+		AccessPasscode   string         `json:"access_passcode"`
+		ScheduledStartAt string         `json:"scheduled_start_at"`
+		QuizJson         map[string]any `json:"quiz_json"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+
+	if strings.TrimSpace(reqBody.QuizEventName) != "" {
+		quizEvent.QuizEventName = strings.TrimSpace(reqBody.QuizEventName)
+	}
+	quizEvent.Course = strings.TrimSpace(reqBody.Course)
+	quizEvent.Tags = strings.TrimSpace(reqBody.Tags)
+	quizEvent.AccessPasscode = strings.TrimSpace(reqBody.AccessPasscode)
+	quizEvent.ScheduledStartAt = parseOptionalScheduledAt(reqBody.ScheduledStartAt)
+
+	targetStatus := quizEvent.Status
+	if reqBody.Publish || strings.EqualFold(strings.TrimSpace(reqBody.Status), "pending") {
+		targetStatus = "pending"
+	} else if strings.EqualFold(strings.TrimSpace(reqBody.Status), "draft") && quizEvent.Status == "draft" {
+		targetStatus = "draft"
+	}
+
+	if code, valErr := sanitizeAndNormalizeQuizJSON(reqBody.QuizJson, targetStatus); valErr != nil {
+		utils.WriteError(w, code, valErr.Error())
+		return
+	}
+
+	channelCode := ""
+	if quizEvent.ChannelCode != nil {
+		channelCode = *quizEvent.ChannelCode
+	}
+	if targetStatus == "pending" && channelCode == "" {
+		channelCode = generateChannelCode()
+		quizEvent.ChannelCode = &channelCode
+	}
+
+	quizEvent.Status = targetStatus
+	if _, err := quizEvent.SetQuizJsonFileMap(reqBody.QuizJson); err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Failed updating quiz JSON: "+err.Error())
+		return
+	}
+	if err := db.DB.Save(&quizEvent).Error; err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Failed updating quiz event")
+		return
+	}
+
+	if targetStatus == "pending" && channelCode != "" {
+		if _, exists := socManager.GetManager().GetRoom(channelCode); !exists {
+			socManager.GetManager().CreateRoom(quizEvent.ID, channelCode, quizEvent.UserID)
+		}
+	}
+
+	utils.RecordAudit(user, "quiz.update_full", "quiz_event", quizEvent.ID, map[string]any{
+		"status": targetStatus,
+	})
+
+	utils.WriteJSON(w, http.StatusOK, map[string]any{
+		"channel_code": channelCode,
+		"status":       targetStatus,
+		"quiz_event":   quizEvent,
+	})
+}
+
+func CloneQuizEvent(w http.ResponseWriter, r *http.Request) {
+	user, status, err := utils.AuthorizeUser(r)
+	if err != nil {
+		utils.WriteError(w, status, err.Error())
+		return
+	}
+	if user.UserType != "teacher" && user.UserType != "admin" {
+		utils.WriteError(w, http.StatusForbidden, "Forbidden")
+		return
+	}
+
+	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	if err != nil || quizID <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
+		return
+	}
+
+	var src models.QuizEvent
+	if err := db.DB.First(&src, quizID).Error; err != nil {
+		utils.WriteError(w, http.StatusNotFound, "Source quiz not found")
+		return
+	}
+	if src.UserID != user.ID && user.UserType != "admin" {
+		utils.WriteError(w, http.StatusForbidden, "Forbidden: you do not own this quiz")
+		return
+	}
+
+	srcJson, err := src.GetQuizJsonFileMap()
+	if err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to read source quiz JSON")
+		return
+	}
+
+	raw, _ := json.Marshal(srcJson)
+	var clonedJson map[string]any
+	_ = json.Unmarshal(raw, &clonedJson)
+	delete(clonedJson, "event_start_time")
+	delete(clonedJson, "event_end_time")
+	delete(clonedJson, "total_paused_ms")
+	clonedJson["status"] = "pending"
+
+	channelCode := generateChannelCode()
+	cloned := models.QuizEvent{
+		QuizEventName:  src.QuizEventName + " (Copy)",
+		ChannelCode:    &channelCode,
+		Status:         "pending",
+		Course:         src.Course,
+		Tags:           src.Tags,
+		AccessPasscode: src.AccessPasscode,
+		UserID:         user.ID,
+	}
+
+	if _, err := cloned.SetQuizJsonFileMap(clonedJson); err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to write cloned quiz JSON")
+		return
+	}
+	if err := db.DB.Create(&cloned).Error; err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to save cloned quiz")
+		return
+	}
+
+	socManager.GetManager().CreateRoom(cloned.ID, channelCode, user.ID)
+	utils.RecordAudit(user, "quiz.clone", "quiz_event", cloned.ID, map[string]any{
+		"source_quiz_id": src.ID,
+		"channel_code":   channelCode,
+	})
+
+	utils.WriteJSON(w, http.StatusCreated, map[string]any{
+		"channel_code": channelCode,
+		"status":       "cloned",
+		"quiz_event":   cloned,
+	})
 }
 
 func ListTeacherQuizEvents(w http.ResponseWriter, r *http.Request) {
@@ -195,16 +423,21 @@ func ListTeacherQuizEvents(w http.ResponseWriter, r *http.Request) {
 		}
 
 		out = append(out, map[string]any{
-			"id":              q.ID,
-			"created_at":      q.CreatedAt,
-			"quiz_event_name": q.QuizEventName,
-			"channel_code":    q.ChannelCode,
-			"status":          quizStatus,
-			"user_id":         q.UserID,
-			"question_count":  qCount,
-			"duration":        duration,
-			"result_count":    len(q.EventResults),
-			"room_active":     roomActive,
+			"id":                 q.ID,
+			"created_at":         q.CreatedAt,
+			"quiz_event_name":    q.QuizEventName,
+			"channel_code":       q.ChannelCode,
+			"status":             quizStatus,
+			"course":             q.Course,
+			"tags":               q.Tags,
+			"scheduled_start_at": q.ScheduledStartAt,
+			"has_passcode":       strings.TrimSpace(q.AccessPasscode) != "",
+			"access_passcode":    q.AccessPasscode,
+			"user_id":            q.UserID,
+			"question_count":     qCount,
+			"duration":           duration,
+			"result_count":       len(q.EventResults),
+			"room_active":        roomActive,
 		})
 	}
 
@@ -248,26 +481,35 @@ func GetQuizDetail(w http.ResponseWriter, r *http.Request) {
 	var remainingMs int64
 	var pauseReason string
 	var startMs, endMs int64
+	var currentQuestionIdx int
 	if quizEvent.ChannelCode != nil {
 		if room, exists := socManager.GetManager().GetRoom(*quizEvent.ChannelCode); exists && room != nil {
 			roomActive = true
 			quizStarted = room.StartQuiz.Load()
 			quizPaused, remainingMs, _, pauseReason = room.GetPauseState()
 			startMs, endMs = room.GetTimeBounds()
+			currentQuestionIdx = room.GetCurrentQuestion()
 		}
 	}
 
+	hasPasscode := strings.TrimSpace(quizEvent.AccessPasscode) != ""
+	if !isPrivileged {
+		quizEvent.AccessPasscode = ""
+	}
+
 	utils.WriteJSON(w, http.StatusOK, map[string]any{
-		"quiz_event":   quizEvent,
-		"quiz_json":    quizJson,
-		"settings":     settings,
-		"room_active":  roomActive,
-		"quiz_started": quizStarted,
-		"quiz_paused":  quizPaused,
-		"remaining_ms": remainingMs,
-		"pause_reason": pauseReason,
-		"start_time":   startMs,
-		"end_time":     endMs,
+		"quiz_event":             quizEvent,
+		"quiz_json":              quizJson,
+		"settings":               settings,
+		"has_passcode":           hasPasscode,
+		"room_active":            roomActive,
+		"quiz_started":           quizStarted,
+		"quiz_paused":            quizPaused,
+		"remaining_ms":           remainingMs,
+		"pause_reason":           pauseReason,
+		"start_time":             startMs,
+		"end_time":               endMs,
+		"current_question_index": currentQuestionIdx,
 	})
 }
 
@@ -296,10 +538,16 @@ func UpdateQuizSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		AllowStudentReview *bool `json:"allow_student_review"`
-		ShowCorrectAnswers *bool `json:"show_correct_answers"`
-		ShowExplanations   *bool `json:"show_explanations"`
-		ShowLeaderboard    *bool `json:"show_leaderboard"`
+		AllowStudentReview *bool   `json:"allow_student_review"`
+		ShowCorrectAnswers *bool   `json:"show_correct_answers"`
+		ShowExplanations   *bool   `json:"show_explanations"`
+		ShowLeaderboard    *bool   `json:"show_leaderboard"`
+		ShuffleQuestions   *bool   `json:"shuffle_questions"`
+		ShuffleOptions     *bool   `json:"shuffle_options"`
+		TrackTabSwitches   *bool   `json:"track_tab_switches"`
+		DisableCopyPaste   *bool   `json:"disable_copy_paste"`
+		PacingMode         *string `json:"pacing_mode"`
+		PerQuestionSeconds *int    `json:"per_question_seconds"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		utils.WriteError(w, http.StatusBadRequest, "Invalid JSON payload")
@@ -324,6 +572,29 @@ func UpdateQuizSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ShowLeaderboard != nil {
 		settings.ShowLeaderboard = *req.ShowLeaderboard
+	}
+	if req.ShuffleQuestions != nil {
+		settings.ShuffleQuestions = *req.ShuffleQuestions
+	}
+	if req.ShuffleOptions != nil {
+		settings.ShuffleOptions = *req.ShuffleOptions
+	}
+	if req.TrackTabSwitches != nil {
+		settings.TrackTabSwitches = *req.TrackTabSwitches
+	}
+	if req.DisableCopyPaste != nil {
+		settings.DisableCopyPaste = *req.DisableCopyPaste
+	}
+	if req.PacingMode != nil {
+		mode := strings.TrimSpace(strings.ToLower(*req.PacingMode))
+		if mode == "host_paced" {
+			settings.PacingMode = "host_paced"
+		} else {
+			settings.PacingMode = "self_paced"
+		}
+	}
+	if req.PerQuestionSeconds != nil && *req.PerQuestionSeconds >= 0 {
+		settings.PerQuestionSeconds = *req.PerQuestionSeconds
 	}
 
 	quizJson["settings"] = utils.SettingsToMap(settings)
@@ -375,6 +646,8 @@ func GetQuizResults(w http.ResponseWriter, r *http.Request) {
 
 	var totalScore, highestScore int
 	questionStats := make(map[int]map[string]any)
+	timeSums := make(map[int]float64)
+	timeCounts := make(map[int]int)
 	for _, entry := range leaderboard {
 		totalScore += entry.ExpScore
 		if entry.ExpScore > highestScore {
@@ -391,11 +664,12 @@ func GetQuizResults(w http.ResponseWriter, r *http.Request) {
 				stat, exists := questionStats[qID]
 				if !exists {
 					stat = map[string]any{
-						"question_id": qID,
-						"text":        m["text"],
-						"type":        m["type"],
-						"correct":     0,
-						"attempts":    0,
+						"question_id":         qID,
+						"text":                m["text"],
+						"type":                m["type"],
+						"correct":             0,
+						"attempts":            0,
+						"option_distribution": make(map[string]int),
 					}
 					questionStats[qID] = stat
 				}
@@ -403,8 +677,48 @@ func GetQuizResults(w http.ResponseWriter, r *http.Request) {
 				if c, ok := m["correct"].(bool); ok && c {
 					stat["correct"] = stat["correct"].(int) + 1
 				}
+				if t, ok := m["time_taken_sec"].(float64); ok && t > 0 {
+					timeSums[qID] += t
+					timeCounts[qID]++
+				}
+				dist := stat["option_distribution"].(map[string]int)
+				if un, _ := m["unanswered"].(bool); un {
+					dist["Unanswered"]++
+				} else if ans := m["student_answer"]; ans != nil {
+					switch v := ans.(type) {
+					case []any:
+						for _, ch := range v {
+							label := strings.TrimSpace(fmt.Sprint(ch))
+							if label != "" {
+								dist[label]++
+							}
+						}
+					case string:
+						label := strings.TrimSpace(v)
+						if label != "" {
+							dist[label]++
+						}
+					default:
+						dist[fmt.Sprint(v)]++
+					}
+				}
 			}
 		}
+	}
+
+	for qID, stat := range questionStats {
+		att := stat["attempts"].(int)
+		corr := stat["correct"].(int)
+		diff := 0.0
+		if att > 0 {
+			diff = math.Round((float64(corr)/float64(att))*1000) / 1000
+		}
+		avgT := 0.0
+		if cnt := timeCounts[qID]; cnt > 0 {
+			avgT = math.Round((timeSums[qID]/float64(cnt))*100) / 100
+		}
+		stat["difficulty_index"] = diff
+		stat["avg_time_sec"] = avgT
 	}
 
 	avgScore := 0.0

@@ -11,6 +11,7 @@ import (
 	"net/smtp"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,10 +27,16 @@ import (
 )
 
 type QuizSettings struct {
-	AllowStudentReview bool `json:"allow_student_review"`
-	ShowCorrectAnswers bool `json:"show_correct_answers"`
-	ShowExplanations   bool `json:"show_explanations"`
-	ShowLeaderboard    bool `json:"show_leaderboard"`
+	AllowStudentReview bool   `json:"allow_student_review"`
+	ShowCorrectAnswers bool   `json:"show_correct_answers"`
+	ShowExplanations   bool   `json:"show_explanations"`
+	ShowLeaderboard    bool   `json:"show_leaderboard"`
+	ShuffleQuestions   bool   `json:"shuffle_questions"`
+	ShuffleOptions     bool   `json:"shuffle_options"`
+	TrackTabSwitches   bool   `json:"track_tab_switches"`
+	DisableCopyPaste   bool   `json:"disable_copy_paste"`
+	PacingMode         string `json:"pacing_mode"`
+	PerQuestionSeconds int    `json:"per_question_seconds"`
 }
 
 func DefaultQuizSettings() QuizSettings {
@@ -38,6 +45,12 @@ func DefaultQuizSettings() QuizSettings {
 		ShowCorrectAnswers: true,
 		ShowExplanations:   true,
 		ShowLeaderboard:    true,
+		ShuffleQuestions:   false,
+		ShuffleOptions:     false,
+		TrackTabSwitches:   false,
+		DisableCopyPaste:   false,
+		PacingMode:         "self_paced",
+		PerQuestionSeconds: 0,
 	}
 }
 
@@ -62,15 +75,48 @@ func ExtractQuizSettings(quizData map[string]any) QuizSettings {
 	if b, ok := raw["show_leaderboard"].(bool); ok {
 		settings.ShowLeaderboard = b
 	}
+	if b, ok := raw["shuffle_questions"].(bool); ok {
+		settings.ShuffleQuestions = b
+	}
+	if b, ok := raw["shuffle_options"].(bool); ok {
+		settings.ShuffleOptions = b
+	}
+	if b, ok := raw["track_tab_switches"].(bool); ok {
+		settings.TrackTabSwitches = b
+	}
+	if b, ok := raw["disable_copy_paste"].(bool); ok {
+		settings.DisableCopyPaste = b
+	}
+	if p, ok := raw["pacing_mode"].(string); ok {
+		p = strings.TrimSpace(strings.ToLower(p))
+		if p == "host_paced" {
+			settings.PacingMode = "host_paced"
+		} else {
+			settings.PacingMode = "self_paced"
+		}
+	}
+	if pqs, ok := toInt(raw["per_question_seconds"]); ok && pqs >= 0 {
+		settings.PerQuestionSeconds = pqs
+	}
 	return settings
 }
 
 func SettingsToMap(s QuizSettings) map[string]any {
+	mode := s.PacingMode
+	if mode != "host_paced" {
+		mode = "self_paced"
+	}
 	return map[string]any{
 		"allow_student_review": s.AllowStudentReview,
 		"show_correct_answers": s.ShowCorrectAnswers,
 		"show_explanations":    s.ShowExplanations,
 		"show_leaderboard":     s.ShowLeaderboard,
+		"shuffle_questions":    s.ShuffleQuestions,
+		"shuffle_options":      s.ShuffleOptions,
+		"track_tab_switches":   s.TrackTabSwitches,
+		"disable_copy_paste":   s.DisableCopyPaste,
+		"pacing_mode":          mode,
+		"per_question_seconds": s.PerQuestionSeconds,
 	}
 }
 
@@ -350,6 +396,8 @@ func SanitizeQuizForStudent(quizData map[string]any) map[string]any {
 				continue
 			}
 			delete(qMap, "correct_answer")
+			delete(qMap, "accepted_answers")
+			delete(qMap, "tolerance")
 			delete(qMap, "explanation")
 			delete(qMap, "explanation_html")
 			if opts, ok := qMap["options"].([]any); ok {
@@ -436,6 +484,104 @@ func (s *SessionStore) PopSession(quizEventID uint) map[uint]map[int]QuizAnswer 
 	return copied
 }
 
+func (s *SessionStore) GetUserAnswers(quizEventID uint, userID uint) map[int]QuizAnswer {
+	s.mu.Lock()
+	session, exists := s.sessions[quizEventID]
+	s.mu.Unlock()
+	if !exists || session == nil {
+		return map[int]QuizAnswer{}
+	}
+	session.Lock()
+	defer session.Unlock()
+	ansMap, ok := session.Answers[userID]
+	if !ok {
+		return map[int]QuizAnswer{}
+	}
+	copied := make(map[int]QuizAnswer, len(ansMap))
+	for qid, a := range ansMap {
+		copied[qid] = a
+	}
+	return copied
+}
+
+func (s *SessionStore) SnapshotSession(quizEventID uint) map[uint]map[int]QuizAnswer {
+	s.mu.Lock()
+	session, exists := s.sessions[quizEventID]
+	s.mu.Unlock()
+	if !exists || session == nil {
+		return map[uint]map[int]QuizAnswer{}
+	}
+	session.Lock()
+	defer session.Unlock()
+	copied := make(map[uint]map[int]QuizAnswer, len(session.Answers))
+	for uid, ansMap := range session.Answers {
+		inner := make(map[int]QuizAnswer, len(ansMap))
+		for qid, a := range ansMap {
+			inner[qid] = a
+		}
+		copied[uid] = inner
+	}
+	return copied
+}
+
+func (s *SessionStore) RestoreSession(quizEventID uint, answersByUser map[uint]map[int]QuizAnswer) {
+	if len(answersByUser) == 0 {
+		return
+	}
+	s.mu.Lock()
+	session := &QuizSession{
+		Answers: make(map[uint]map[int]QuizAnswer, len(answersByUser)),
+	}
+	for uid, ansMap := range answersByUser {
+		inner := make(map[int]QuizAnswer, len(ansMap))
+		for qid, a := range ansMap {
+			inner[qid] = a
+		}
+		session.Answers[uid] = inner
+	}
+	s.sessions[quizEventID] = session
+	s.mu.Unlock()
+}
+
+func isEmptyQuizAnswerValue(val any) bool {
+	if val == nil {
+		return true
+	}
+	if sArr, ok := val.([]any); ok {
+		return len(sArr) == 0
+	}
+	if sStr, ok := val.([]string); ok {
+		return len(sStr) == 0
+	}
+	if str, ok := val.(string); ok {
+		return strings.TrimSpace(str) == ""
+	}
+	return false
+}
+
+func (s *SessionStore) GetAnsweredQuestionIDs(quizEventID uint) map[uint][]int {
+	s.mu.Lock()
+	session, exists := s.sessions[quizEventID]
+	s.mu.Unlock()
+	out := make(map[uint][]int)
+	if !exists || session == nil {
+		return out
+	}
+	session.Lock()
+	defer session.Unlock()
+	for uid, ansMap := range session.Answers {
+		qids := make([]int, 0, len(ansMap))
+		for qid, ans := range ansMap {
+			if !isEmptyQuizAnswerValue(ans.Answer) {
+				qids = append(qids, qid)
+			}
+		}
+		sort.Ints(qids)
+		out[uid] = qids
+	}
+	return out
+}
+
 func (s *SessionStore) ClearAll() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -474,10 +620,15 @@ func PrepareEndQuiz(quizEvent models.QuizEvent, store *SessionStore) ([]Leaderbo
 
 	quizJson["status"] = "completed"
 	quizEvent.Status = "completed"
+	quizEvent.RoomStateJSON = nil
 	if _, err := quizEvent.SetQuizJsonFileMap(quizJson); err != nil {
 		return leaderboard, err
 	}
-	if err := db.DB.Save(&quizEvent).Error; err != nil {
+	if err := db.DB.Model(&quizEvent).Updates(map[string]any{
+		"status":          "completed",
+		"quiz_json_file":  quizEvent.QuizJsonFile,
+		"room_state_json": nil,
+	}).Error; err != nil {
 		return leaderboard, err
 	}
 
@@ -500,6 +651,7 @@ func FinalizeQuiz(quizEventID uint, channelCode string, store *SessionStore) ([]
 	}
 
 	var participantIDs []uint
+	violationsMap := make(map[uint]int)
 	if channelCode != "" {
 		if room, exists := socManager.GetManager().GetRoom(channelCode); exists && room != nil {
 			startMs, endMs := room.GetTimeBounds()
@@ -514,6 +666,7 @@ func FinalizeQuiz(quizEventID uint, channelCode string, store *SessionStore) ([]
 				quizData["total_paused_ms"] = totalPausedMs
 			}
 			participantIDs = room.GetParticipantIDs()
+			violationsMap = room.GetViolations()
 		}
 	}
 
@@ -545,6 +698,7 @@ func FinalizeQuiz(quizEventID uint, channelCode string, store *SessionStore) ([]
 			ansMap = map[int]QuizAnswer{}
 		}
 		score, analytics := CalculateResults(ansMap, quizData)
+		analytics["integrity_violations"] = violationsMap[uid]
 		analyticsBytes, _ := json.Marshal(analytics)
 		analyticsJson := datatypes.JSON(analyticsBytes)
 
@@ -674,30 +828,24 @@ func CalculateResults(answers map[int]QuizAnswer, quizData map[string]any) (int,
 
 		ans, exists := answers[qID]
 		isCorrect := false
-		unanswered := !exists || ans.Answer == nil
-		if !unanswered {
-			if sliceVal, ok := ans.Answer.([]any); ok && len(sliceVal) == 0 {
-				unanswered = true
-			} else if sliceStr, ok := ans.Answer.([]string); ok && len(sliceStr) == 0 {
-				unanswered = true
-			} else if strVal, ok := ans.Answer.(string); ok && strings.TrimSpace(strVal) == "" {
-				unanswered = true
-			}
-		}
+		unanswered := !exists || isEmptyQuizAnswerValue(ans.Answer)
+		partialEarned := 0
 
 		var correctAnswerVal any
 		var timeTakenSec float64
 
 		switch qType {
-		case "mcq", "msq":
+		case "mcq", "msq", "true_false":
 			correctAnswerVal = extractCorrectOptionOriginals(qMap)
 		case "numeric":
 			correctAnswerVal = qMap["correct_answer"]
+		case "short_answer":
+			correctAnswerVal = extractAcceptedStrings(qMap)
 		}
 
 		if !unanswered {
 			switch qType {
-			case "mcq":
+			case "mcq", "true_false":
 				correctOpts := extractCorrectOptionSet(qMap)
 				selected := extractStringChoices(ans.Answer)
 				if len(selected) > 0 && correctOpts[selected[0]] {
@@ -710,23 +858,60 @@ func CalculateResults(answers map[int]QuizAnswer, quizData map[string]any) (int,
 				for _, s := range selected {
 					selectedSet[s] = true
 				}
-				if len(correctOpts) > 0 && len(selectedSet) == len(correctOpts) {
-					allMatch := true
+				if len(correctOpts) > 0 && len(selectedSet) > 0 {
+					matched := 0
+					wrongPicked := 0
 					for s := range selectedSet {
-						if !correctOpts[s] {
-							allMatch = false
-							break
+						if correctOpts[s] {
+							matched++
+						} else {
+							wrongPicked++
 						}
 					}
-					if allMatch {
+					if wrongPicked == 0 && matched == len(correctOpts) {
 						isCorrect = true
+					} else if toBool(qMap["partial_credit"]) && wrongPicked == 0 && matched > 0 {
+						partialEarned = int(math.Round(float64(points) * float64(matched) / float64(len(correctOpts))))
 					}
 				}
 			case "numeric":
 				correctVal, cOK := toFloat64(qMap["correct_answer"])
 				studentVal, sOK := toFloat64(ans.Answer)
-				if cOK && sOK && math.Abs(studentVal-correctVal) <= 1e-6 {
+				tol := 1e-6
+				if customTol, hasTol := toFloat64(qMap["tolerance"]); hasTol && customTol >= 0 {
+					tol = customTol
+				}
+				if cOK && sOK && math.Abs(studentVal-correctVal) <= tol {
 					isCorrect = true
+				}
+			case "short_answer":
+				accepted := extractAcceptedStrings(qMap)
+				studentStr := strings.TrimSpace(extractRawAnswerString(ans.Answer))
+				caseSensitive := toBool(qMap["case_sensitive"])
+				useRegex := toBool(qMap["use_regex"])
+				for _, pattern := range accepted {
+					p := strings.TrimSpace(pattern)
+					if p == "" {
+						continue
+					}
+					if useRegex {
+						regexPattern := p
+						if !caseSensitive && !strings.HasPrefix(regexPattern, "(?i)") {
+							regexPattern = "(?i)" + regexPattern
+						}
+						if re, err := regexp.Compile(regexPattern); err == nil && re.MatchString(studentStr) {
+							isCorrect = true
+							break
+						}
+					} else if caseSensitive {
+						if studentStr == p {
+							isCorrect = true
+							break
+						}
+					} else if strings.EqualFold(studentStr, p) {
+						isCorrect = true
+						break
+					}
 				}
 			}
 
@@ -745,8 +930,18 @@ func CalculateResults(answers map[int]QuizAnswer, quizData map[string]any) (int,
 			score += points
 			earned = points
 			analytics.CorrectCount++
+		} else if partialEarned > 0 {
+			score += partialEarned
+			earned = partialEarned
+			analytics.WrongCount++
 		} else {
 			analytics.WrongCount++
+			if !unanswered {
+				if neg, ok := toInt(qMap["negative_points"]); ok && neg > 0 {
+					earned = -neg
+					score += earned
+				}
+			}
 		}
 
 		var studentAnsVal any
@@ -773,6 +968,47 @@ func CalculateResults(answers map[int]QuizAnswer, quizData map[string]any) (int,
 		return score, map[string]any{}
 	}
 	return score, mapified
+}
+
+func extractAcceptedStrings(qMap map[string]any) []string {
+	out := make([]string, 0)
+	if rawList, ok := qMap["accepted_answers"].([]any); ok {
+		for _, item := range rawList {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+	} else if strList, ok := qMap["accepted_answers"].([]string); ok {
+		for _, s := range strList {
+			if strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+	}
+	if len(out) == 0 {
+		if single, ok := qMap["correct_answer"].(string); ok && strings.TrimSpace(single) != "" {
+			out = append(out, strings.TrimSpace(single))
+		}
+	}
+	return out
+}
+
+func extractRawAnswerString(val any) string {
+	switch v := val.(type) {
+	case string:
+		return v
+	case []string:
+		if len(v) > 0 {
+			return v[0]
+		}
+	case []any:
+		if len(v) > 0 {
+			return fmt.Sprint(v[0])
+		}
+	case float64, int, int64:
+		return fmt.Sprint(v)
+	}
+	return ""
 }
 
 func extractCorrectOptionOriginals(qMap map[string]any) []string {

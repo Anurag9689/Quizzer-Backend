@@ -15,6 +15,7 @@ import (
 	"OnlineQuizSystem/utils"
 
 	"github.com/gorilla/websocket"
+	"gorm.io/datatypes"
 )
 
 var upgrader = websocket.Upgrader{
@@ -24,21 +25,100 @@ var upgrader = websocket.Upgrader{
 var sessionStore = utils.NewSessionStore()
 
 const (
-	MsgTypeAnswer        = "answer"
-	MsgTypeAnswerAck     = "answer_ack"
-	MsgTypeAnswerUpdate  = "answer_update"
-	MsgTypeQuizProgress  = "progress"
-	MsgTypeEndQuiz       = "end_quiz_event"
-	MsgTypeQuizStarted   = "start_quiz_event"
-	MsgTypePauseQuiz     = "pause_quiz_event"
-	MsgTypeResumeQuiz    = "resume_quiz_event"
-	MsgTypeGetClients    = "get_clients"
-	MsgTypeRemoveClients = "remove_clients"
-	MsgTypeRemoveClient  = "remove_client"
-	MsgTypeStudentsUpd   = "students_update"
-	MsgTypeRoomJoined    = "room_joined"
-	MsgTypeExitEvent     = "exit_event"
+	MsgTypeAnswer           = "answer"
+	MsgTypeAnswerAck        = "answer_ack"
+	MsgTypeAnswerUpdate     = "answer_update"
+	MsgTypeQuizProgress     = "progress"
+	MsgTypeEndQuiz          = "end_quiz_event"
+	MsgTypeQuizStarted      = "start_quiz_event"
+	MsgTypePauseQuiz        = "pause_quiz_event"
+	MsgTypeResumeQuiz       = "resume_quiz_event"
+	MsgTypeTimerExtended    = "timer_extended"
+	MsgTypeAnnouncement     = "host_announcement"
+	MsgTypeIntegrityEvent   = "integrity_event"
+	MsgTypeIntegrityAlert   = "integrity_alert"
+	MsgTypeSubmitQuiz       = "submit_quiz"
+	MsgTypeSubmissionConf   = "submission_confirmed"
+	MsgTypeStudentSubmitted = "student_submitted"
+	MsgTypeQuestionChanged  = "question_changed"
+	MsgTypeGetClients       = "get_clients"
+	MsgTypeRemoveClients    = "remove_clients"
+	MsgTypeRemoveClient     = "remove_client"
+	MsgTypeStudentsUpd      = "students_update"
+	MsgTypeRoomJoined       = "room_joined"
+	MsgTypeExitEvent        = "exit_event"
 )
+
+type PersistedRoomEnvelope struct {
+	Room    socManager.RoomPersistentState    `json:"room"`
+	Answers map[uint]map[int]utils.QuizAnswer `json:"answers,omitempty"`
+}
+
+func PersistRoomState(quizEventID uint, room *socManager.Room) {
+	if db.DB == nil || room == nil || quizEventID == 0 {
+		return
+	}
+	env := PersistedRoomEnvelope{
+		Room:    room.ExportPersistentState(),
+		Answers: sessionStore.SnapshotSession(quizEventID),
+	}
+	raw, err := json.Marshal(env)
+	if err != nil {
+		log.Printf("Warning: failed to marshal room state (%d): %v", quizEventID, err)
+		return
+	}
+	j := datatypes.JSON(raw)
+	if err := db.DB.Model(&models.QuizEvent{}).Where("id = ?", quizEventID).Update("room_state_json", &j).Error; err != nil {
+		log.Printf("Warning: failed to persist room state (%d): %v", quizEventID, err)
+	}
+}
+
+func RestoreActiveRoomsFromDB() {
+	if db.DB == nil {
+		return
+	}
+	var events []models.QuizEvent
+	if err := db.DB.Where("status IN ?", []string{"pending", "active", "paused"}).Find(&events).Error; err != nil {
+		log.Printf("Warning: failed to query active quiz events on startup: %v", err)
+		return
+	}
+	for _, ev := range events {
+		if ev.ChannelCode == nil || strings.TrimSpace(*ev.ChannelCode) == "" {
+			continue
+		}
+		code := *ev.ChannelCode
+		if ev.RoomStateJSON == nil || len(*ev.RoomStateJSON) == 0 {
+			socManager.GetManager().CreateRoom(ev.ID, code, ev.UserID)
+			continue
+		}
+		var env PersistedRoomEnvelope
+		if err := json.Unmarshal(*ev.RoomStateJSON, &env); err != nil {
+			log.Printf("Warning: failed to decode room state for quiz %d: %v", ev.ID, err)
+			socManager.GetManager().CreateRoom(ev.ID, code, ev.UserID)
+			continue
+		}
+		restoredRoom := socManager.GetManager().RestoreRoomFromState(ev.ID, code, ev.UserID, env.Room)
+		sessionStore.RestoreSession(ev.ID, env.Answers)
+
+		if env.Room.StartQuiz && !env.Room.Paused {
+			remMs := env.Room.EventEndTime - time.Now().UnixMilli()
+			eventCopy := ev
+			if remMs <= 0 {
+				log.Printf("Finalizing expired quiz %d recovered after restart", eventCopy.ID)
+				if _, err := FinalizeAndBroadcastEnd(eventCopy, restoredRoom); err != nil {
+					log.Printf("Failed finalizing recovered quiz %d: %v", eventCopy.ID, err)
+				}
+			} else {
+				restoredRoom.SetAutoEndTimer(time.Duration(remMs)*time.Millisecond, func() {
+					log.Printf("Auto-ending recovered quiz %d after remaining %dms timer", eventCopy.ID, remMs)
+					if _, err := FinalizeAndBroadcastEnd(eventCopy, restoredRoom); err != nil {
+						log.Printf("Auto-end recovered quiz %d failed: %v", eventCopy.ID, err)
+					}
+				})
+			}
+		}
+	}
+}
 
 func GetSessionStore() *utils.SessionStore {
 	return sessionStore
@@ -74,6 +154,10 @@ func FinalizeAndBroadcastEnd(quizEvent models.QuizEvent, room *socManager.Room) 
 	}
 
 	return leaderboard, nil
+}
+
+func PushStudentsUpdate(room *socManager.Room) {
+	pushStudentsUpdate(room)
 }
 
 func pushStudentsUpdate(room *socManager.Room) {
@@ -115,9 +199,12 @@ func pushStudentsUpdate(room *socManager.Room) {
 	}
 
 	room.SendToTeacher(map[string]any{
-		"type":           MsgTypeStudentsUpd,
-		"students":       students,
-		"JoinedStudents": joinedMap,
+		"type":            MsgTypeStudentsUpd,
+		"students":        students,
+		"JoinedStudents":  joinedMap,
+		"submitted_ids":   room.GetSubmittedIDs(),
+		"violations":      room.GetViolations(),
+		"answered_matrix": sessionStore.GetAnsweredQuestionIDs(room.QuizEventID),
 	})
 }
 
@@ -196,21 +283,36 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
 	startMs, endMs := room.GetTimeBounds()
 	paused, remainingMs, _, pauseReason := room.GetPauseState()
 
+	pacingMode := "self_paced"
+	if quizJson, jsonErr := quizEvent.GetQuizJsonFileMap(); jsonErr == nil {
+		settings := utils.ExtractQuizSettings(quizJson)
+		pacingMode = settings.PacingMode
+	}
+
+	var savedAnswers map[int]utils.QuizAnswer
+	if !isHost {
+		savedAnswers = sessionStore.GetUserAnswers(quizEvent.ID, user.ID)
+	}
+
 	if err := client.WriteJSON(map[string]any{
-		"type":            MsgTypeRoomJoined,
-		"message":         welcomeMsg,
-		"is_teacher":      isHost,
-		"is_host":         isHost,
-		"quiz_id":         quizEvent.ID,
-		"quiz_event_name": quizEvent.QuizEventName,
-		"channel_code":    channelCode,
-		"quiz_started":    room.StartQuiz.Load(),
-		"quiz_paused":     paused,
-		"remaining_ms":    remainingMs,
-		"pause_reason":    pauseReason,
-		"start_time":      startMs,
-		"end_time":        endMs,
-		"quiz_ended":      room.Ended.Load(),
+		"type":                   MsgTypeRoomJoined,
+		"message":                welcomeMsg,
+		"is_teacher":             isHost,
+		"is_host":                isHost,
+		"quiz_id":                quizEvent.ID,
+		"quiz_event_name":        quizEvent.QuizEventName,
+		"channel_code":           channelCode,
+		"quiz_started":           room.StartQuiz.Load(),
+		"quiz_paused":            paused,
+		"remaining_ms":           remainingMs,
+		"pause_reason":           pauseReason,
+		"start_time":             startMs,
+		"end_time":               endMs,
+		"quiz_ended":             room.Ended.Load(),
+		"pacing_mode":            pacingMode,
+		"current_question_index": room.GetCurrentQuestion(),
+		"submitted":              !isHost && room.IsSubmitted(user.ID),
+		"saved_answers":          savedAnswers,
 	}); err != nil {
 		return
 	}
@@ -226,13 +328,14 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
 			_ = client.WriteJSON(map[string]any{
 				"type": MsgTypeQuizStarted,
 				"payload": map[string]any{
-					"quiz_id":      quizEvent.ID,
-					"start_time":   startMs,
-					"end_time":     endMs,
-					"paused":       paused,
-					"remaining_ms": remainingMs,
-					"pause_reason": pauseReason,
-					"quiz_json":    payloadQuiz,
+					"quiz_id":                quizEvent.ID,
+					"start_time":             startMs,
+					"end_time":               endMs,
+					"paused":                 paused,
+					"remaining_ms":           remainingMs,
+					"pause_reason":           pauseReason,
+					"current_question_index": room.GetCurrentQuestion(),
+					"quiz_json":              payloadQuiz,
 				},
 			})
 		}
@@ -271,6 +374,7 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				if len(removed) > 0 {
+					PersistRoomState(quizEvent.ID, room)
 					utils.RecordAudit(user, "quiz.kick_student", "quiz_event", quizEvent.ID, map[string]any{
 						"removed": removed,
 					})
@@ -293,7 +397,84 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
 					})
 					continue
 				}
+				if room.IsSubmitted(user.ID) {
+					_ = client.WriteJSON(map[string]any{
+						"type":  "error",
+						"code":  "ALREADY_SUBMITTED",
+						"error": "You have already finalized your quiz submission",
+					})
+					continue
+				}
 				handleAnswerSubmission(room, client, msg.Payload)
+			}
+
+		case MsgTypeSubmitQuiz:
+			if !isHost && room.StartQuiz.Load() && !room.Ended.Load() {
+				if room.MarkSubmitted(user.ID) {
+					PersistRoomState(quizEvent.ID, room)
+					answeredCount := len(sessionStore.GetAnsweredQuestionIDs(quizEvent.ID)[user.ID])
+					nowMs := time.Now().UnixMilli()
+					_ = client.WriteJSON(map[string]any{
+						"type":           MsgTypeSubmissionConf,
+						"answered_count": answeredCount,
+						"timestamp":      nowMs,
+					})
+					room.BroadcastToHosts(map[string]any{
+						"type":           MsgTypeStudentSubmitted,
+						"user_id":        user.ID,
+						"answered_count": answeredCount,
+						"timestamp":      nowMs,
+					})
+					pushStudentsUpdate(room)
+				}
+			}
+
+		case MsgTypeIntegrityEvent:
+			if !isHost && room.StartQuiz.Load() && !room.Ended.Load() && !room.Paused.Load() && !room.IsSubmitted(user.ID) {
+				var req struct {
+					Kind string `json:"kind"`
+				}
+				_ = json.Unmarshal(msg.Payload, &req)
+				kind := strings.TrimSpace(req.Kind)
+				if kind == "" {
+					kind = "focus_lost"
+				}
+				count := room.RecordViolation(user.ID)
+				PersistRoomState(quizEvent.ID, room)
+				room.BroadcastToHosts(map[string]any{
+					"type":      MsgTypeIntegrityAlert,
+					"user_id":   user.ID,
+					"kind":      kind,
+					"count":     count,
+					"timestamp": time.Now().UnixMilli(),
+				})
+				pushStudentsUpdate(room)
+			}
+
+		case MsgTypeAnnouncement:
+			if isHost {
+				var req struct {
+					Message string `json:"message"`
+				}
+				if err := json.Unmarshal(msg.Payload, &req); err != nil {
+					_ = client.WriteJSON(map[string]string{"type": "error", "error": "invalid announcement payload"})
+					continue
+				}
+				text := strings.TrimSpace(req.Message)
+				if text == "" {
+					continue
+				}
+				sender := user.UserDetails.FullName
+				if sender == "" {
+					sender = user.Email
+				}
+				utils.RecordAudit(user, "quiz.announcement", "quiz_event", quizEvent.ID, map[string]any{"message": text})
+				room.BroadcastAll(map[string]any{
+					"type":      MsgTypeAnnouncement,
+					"message":   text,
+					"sender":    sender,
+					"timestamp": time.Now().UnixMilli(),
+				})
 			}
 
 		case MsgTypeExitEvent:
@@ -317,6 +498,8 @@ func handleAnswerSubmission(room *socManager.Room, client *socManager.Client, pa
 	answer.Timestamp = time.Now().UnixMilli()
 
 	answeredCount := sessionStore.RecordAnswer(room.QuizEventID, client.UserID, answer)
+	answeredIDs := sessionStore.GetAnsweredQuestionIDs(room.QuizEventID)[client.UserID]
+	PersistRoomState(room.QuizEventID, room)
 
 	_ = client.WriteJSON(map[string]any{
 		"type":           MsgTypeAnswerAck,
@@ -326,10 +509,11 @@ func handleAnswerSubmission(room *socManager.Room, client *socManager.Client, pa
 	})
 
 	room.SendToTeacher(map[string]any{
-		"type":           MsgTypeAnswerUpdate,
-		"user_id":        client.UserID,
-		"question_id":    answer.QuestionID,
-		"answered_count": answeredCount,
-		"timestamp":      answer.Timestamp,
+		"type":                  MsgTypeAnswerUpdate,
+		"user_id":               client.UserID,
+		"question_id":           answer.QuestionID,
+		"answered_count":        answeredCount,
+		"answered_question_ids": answeredIDs,
+		"timestamp":             answer.Timestamp,
 	})
 }

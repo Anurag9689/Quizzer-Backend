@@ -1014,3 +1014,280 @@ func TestLegacyEventResultReviewFallback(t *testing.T) {
 		t.Fatalf("q2 legacy backfill failed (expected unanswered=true & correct_answer=9): %+v", q2)
 	}
 }
+
+func TestAdvancedQuestionTypesAndGrading(t *testing.T) {
+	quizData := map[string]any{
+		"event_start_time": int64(10000),
+		"questions": []any{
+			map[string]any{
+				"id": float64(1), "text": "Earth is round?", "type": "true_false", "points": float64(4),
+				"negative_points": float64(1),
+				"options": []any{
+					map[string]any{"option": "True", "correct": true},
+					map[string]any{"option": "False", "correct": false},
+				},
+			},
+			map[string]any{
+				"id": float64(2), "text": "Capital of Japan?", "type": "short_answer", "points": float64(5),
+				"accepted_answers": []any{"Tokyo", "Tokyo City"},
+				"case_sensitive":   false,
+			},
+			map[string]any{
+				"id": float64(3), "text": "Color regex", "type": "short_answer", "points": float64(3),
+				"accepted_answers": []any{"^colou?r$"},
+				"use_regex":        true,
+			},
+			map[string]any{
+				"id": float64(4), "text": "Pi approx", "type": "numeric", "points": float64(6),
+				"correct_answer": float64(3.14),
+				"tolerance":      float64(0.05),
+			},
+			map[string]any{
+				"id": float64(5), "text": "Primes (partial credit)", "type": "msq", "points": float64(4),
+				"partial_credit": true,
+				"options": []any{
+					map[string]any{"option": "2", "correct": true},
+					map[string]any{"option": "3", "correct": true},
+					map[string]any{"option": "4", "correct": false},
+				},
+			},
+			map[string]any{
+				"id": float64(6), "text": "Skipped negative test", "type": "mcq", "points": float64(5),
+				"negative_points": float64(2),
+				"options": []any{
+					map[string]any{"option": "A", "correct": true},
+					map[string]any{"option": "B", "correct": false},
+				},
+			},
+		},
+	}
+
+	// Case 1: Wrong T/F (-1), right short answer (+5), regex match (+3), numeric within tol (+6), 1/2 partial MSQ (+2), skipped Q6 (0, no negative penalty) = 15
+	answers := map[int]utils.QuizAnswer{
+		1: {QuestionID: 1, Answer: []any{"False"}, Timestamp: 11000},
+		2: {QuestionID: 2, Answer: "  tokyo ", Timestamp: 12000},
+		3: {QuestionID: 3, Answer: "Colour", Timestamp: 13000},
+		4: {QuestionID: 4, Answer: 3.16, Timestamp: 14000},
+		5: {QuestionID: 5, Answer: []any{"2"}, Timestamp: 15000},
+	}
+	score, analytics := utils.CalculateResults(answers, quizData)
+	if score != 15 {
+		t.Fatalf("expected score 15 (-1 + 5 + 3 + 6 + 2 + 0), got %d (%+v)", score, analytics)
+	}
+}
+
+func TestDraftEditCloneAndQuestionBank(t *testing.T) {
+	srv := setupTestServer(t)
+	client := srv.Client()
+
+	teacherTok, _ := registerAndLogin(t, client, srv.URL, "bankteach@example.com", "pass1234", "teacher", "Bank Teach", "")
+	sTok, _ := registerAndLogin(t, client, srv.URL, "bankstud@example.com", "pass1234", "student", "Bank Stud", "")
+
+	// Create as draft (no room created yet)
+	st, draftBody, raw := doJSON(t, client, http.MethodPost, srv.URL+"/quiz", teacherTok, map[string]any{
+		"quiz_event_name": "CS101 Draft",
+		"status":          "draft",
+		"course":          "CS101",
+		"tags":            "midterm,algo",
+		"access_passcode": "SEC99",
+		"quiz_json": map[string]any{
+			"duration":  60,
+			"questions": []any{map[string]any{"id": 1, "text": "2+2?", "type": "numeric", "points": 5, "correct_answer": 4}},
+		},
+	})
+	if st != http.StatusCreated || draftBody["status"] != "draft" || draftBody["channel_code"] != "" {
+		t.Fatalf("expected draft quiz without channel_code, got %d %s", st, string(raw))
+	}
+	quizID := int(draftBody["quiz_event"].(map[string]any)["ID"].(float64))
+
+	// Edit draft and publish
+	st, updBody, raw := doJSON(t, client, http.MethodPut, fmt.Sprintf("%s/quiz/%d", srv.URL, quizID), teacherTok, map[string]any{
+		"quiz_event_name": "CS101 Published",
+		"publish":         true,
+		"course":          "CS101",
+		"tags":            "midterm,algo",
+		"access_passcode": "SEC99",
+		"quiz_json": map[string]any{
+			"duration":  90,
+			"questions": []any{map[string]any{"id": 1, "text": "3+3?", "type": "numeric", "points": 5, "correct_answer": 6}},
+		},
+	})
+	if st != http.StatusOK || updBody["status"] != "pending" || updBody["channel_code"] == "" {
+		t.Fatalf("publish draft failed (%d): %s", st, string(raw))
+	}
+
+	// Clone quiz
+	st, cloneBody, raw := doJSON(t, client, http.MethodPost, fmt.Sprintf("%s/quiz/%d/clone", srv.URL, quizID), teacherTok, nil)
+	if st != http.StatusCreated || cloneBody["channel_code"] == "" {
+		t.Fatalf("clone quiz failed (%d): %s", st, string(raw))
+	}
+
+	// Question Bank Create / List / Delete
+	st, qbCreated, raw := doJSON(t, client, http.MethodPost, srv.URL+"/question-bank", teacherTok, map[string]any{
+		"title":  "Binary Search Time Complexity",
+		"course": "CS101",
+		"tags":   "algo,complexity",
+		"question_json": map[string]any{
+			"type":   "mcq",
+			"text":   "What is binary search worst-case complexity?",
+			"points": 4,
+			"options": []any{
+				map[string]any{"option": "O(log n)", "correct": true},
+				map[string]any{"option": "O(n)", "correct": false},
+			},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create bank item failed (%d): %s", st, string(raw))
+	}
+	bankID := int(qbCreated["ID"].(float64))
+
+	// Student blocked from question bank
+	st, _, _ = doJSON(t, client, http.MethodGet, srv.URL+"/question-bank", sTok, nil)
+	if st != http.StatusForbidden {
+		t.Fatalf("expected 403 for student on /question-bank, got %d", st)
+	}
+
+	st, _, _ = doJSON(t, client, http.MethodDelete, fmt.Sprintf("%s/question-bank/%d", srv.URL, bankID), teacherTok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("delete bank item failed: %d", st)
+	}
+}
+
+func TestPhase5LiveControlsAndRecovery(t *testing.T) {
+	srv := setupTestServer(t)
+	client := srv.Client()
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	teacherTok, _ := registerAndLogin(t, client, srv.URL, "p5host@example.com", "pass1234", "teacher", "P5 Host", "")
+	sTok, _ := registerAndLogin(t, client, srv.URL, "p5stud@example.com", "pass1234", "student", "P5 Stud", "")
+
+	st, createBody, raw := doJSON(t, client, http.MethodPost, srv.URL+"/quiz", teacherTok, map[string]any{
+		"quiz_event_name": "Phase 5 Live Room",
+		"access_passcode": "PASS123",
+		"quiz_json": map[string]any{
+			"duration": 60,
+			"settings": map[string]any{
+				"pacing_mode":          "host_paced",
+				"allow_student_review": true,
+				"track_tab_switches":   true,
+			},
+			"questions": []any{
+				map[string]any{"id": 1, "text": "Q1", "type": "short_answer", "points": 5, "accepted_answers": []any{"go"}},
+				map[string]any{"id": 2, "text": "Q2", "type": "numeric", "points": 5, "correct_answer": 42},
+			},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create failed (%d): %s", st, string(raw))
+	}
+	code := createBody["channel_code"].(string)
+	quizID := int(createBody["quiz_event"].(map[string]any)["ID"].(float64))
+
+	// Wrong passcode fails with passcode_required=true; valid passcode succeeds
+	st, failJoin, _ := doJSON(t, client, http.MethodPost, srv.URL+"/quiz/join", sTok, map[string]any{
+		"channel_code": code,
+		"passcode":     "WRONG",
+	})
+	if st != http.StatusForbidden || failJoin["passcode_required"] != true {
+		t.Fatalf("expected 403 passcode_required=true, got %d %+v", st, failJoin)
+	}
+	st, _, raw = doJSON(t, client, http.MethodPost, srv.URL+"/quiz/join", sTok, map[string]any{
+		"channel_code": code,
+		"passcode":     "PASS123",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("join with valid passcode failed (%d): %s", st, string(raw))
+	}
+
+	teacherWS := dialTestWS(t, wsBase, code, teacherTok)
+	defer teacherWS.Close()
+	readMsgOfType(t, teacherWS, sockets.MsgTypeRoomJoined)
+
+	sWS := dialTestWS(t, wsBase, code, sTok)
+	readMsgOfType(t, sWS, sockets.MsgTypeRoomJoined)
+
+	st, _, _ = doJSON(t, client, http.MethodPost, fmt.Sprintf("%s/quiz/%d/start", srv.URL, quizID), teacherTok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("start failed: %d", st)
+	}
+	readMsgOfType(t, sWS, sockets.MsgTypeQuizStarted)
+	readMsgOfType(t, teacherWS, sockets.MsgTypeQuizStarted)
+
+	// Extend timer +30s
+	st, extBody, raw := doJSON(t, client, http.MethodPost, fmt.Sprintf("%s/quiz/%d/extend", srv.URL, quizID), teacherTok, map[string]any{
+		"extra_seconds": 30,
+	})
+	if st != http.StatusOK || extBody["status"] != "extended" {
+		t.Fatalf("extend failed (%d): %s", st, string(raw))
+	}
+	readMsgOfType(t, sWS, sockets.MsgTypeTimerExtended)
+
+	// Host advances to question_index=1 (Q2)
+	st, advBody, _ := doJSON(t, client, http.MethodPost, fmt.Sprintf("%s/quiz/%d/advance", srv.URL, quizID), teacherTok, map[string]any{
+		"question_index": 1,
+	})
+	if st != http.StatusOK || int(advBody["question_index"].(float64)) != 1 {
+		t.Fatalf("advance failed: %d %+v", st, advBody)
+	}
+	readMsgOfType(t, sWS, sockets.MsgTypeQuestionChanged)
+
+	// Host announcement & student integrity violation + answer Q1
+	_ = teacherWS.WriteJSON(map[string]any{"type": sockets.MsgTypeAnnouncement, "payload": map[string]any{"message": "5 mins left"}})
+	ann := readMsgOfType(t, sWS, sockets.MsgTypeAnnouncement)
+	if ann["message"] != "5 mins left" {
+		t.Fatalf("unexpected announcement: %+v", ann)
+	}
+
+	_ = sWS.WriteJSON(map[string]any{"type": sockets.MsgTypeIntegrityEvent, "payload": map[string]any{"kind": "tab_switch"}})
+	alert := readMsgOfType(t, teacherWS, sockets.MsgTypeIntegrityAlert)
+	if int(alert["count"].(float64)) != 1 {
+		t.Fatalf("expected violation count 1, got %+v", alert)
+	}
+
+	_ = sWS.WriteJSON(map[string]any{"type": "answer", "payload": map[string]any{"question_id": 1, "answer": "Go"}})
+	readMsgOfType(t, sWS, sockets.MsgTypeAnswerAck)
+
+	// Simulate server restart: wipe in-memory rooms and sessions, then recover from DB
+	_ = sWS.Close()
+	_ = teacherWS.Close()
+	socManager.GetManager().Reset()
+	sockets.GetSessionStore().ClearAll()
+	sockets.RestoreActiveRoomsFromDB()
+
+	// Reconnect student WS and confirm saved_answers & current_question_index survived restart
+	sWS2 := dialTestWS(t, wsBase, code, sTok)
+	defer sWS2.Close()
+	rejoined := readMsgOfType(t, sWS2, sockets.MsgTypeRoomJoined)
+	if int(rejoined["current_question_index"].(float64)) != 1 {
+		t.Fatalf("expected recovered question index 1, got %+v", rejoined)
+	}
+	savedMap, ok := rejoined["saved_answers"].(map[string]any)
+	if !ok || savedMap["1"] == nil {
+		t.Fatalf("expected saved answer for Q1 after restart, got %+v", rejoined["saved_answers"])
+	}
+
+	// Student submits early and post-submit answer edit is blocked
+	_ = sWS2.WriteJSON(map[string]any{"type": sockets.MsgTypeSubmitQuiz, "payload": map[string]any{}})
+	readMsgOfType(t, sWS2, sockets.MsgTypeSubmissionConf)
+
+	_ = sWS2.WriteJSON(map[string]any{"type": "answer", "payload": map[string]any{"question_id": 2, "answer": 42}})
+	errMsg := readMsgOfType(t, sWS2, "error")
+	if errMsg["code"] != "ALREADY_SUBMITTED" {
+		t.Fatalf("expected ALREADY_SUBMITTED error after submit, got %+v", errMsg)
+	}
+
+	st, _, raw = doJSON(t, client, http.MethodPost, fmt.Sprintf("%s/quiz/%d/end", srv.URL, quizID), teacherTok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("end quiz after recovery failed (%d): %s", st, string(raw))
+	}
+
+	st, resBody, _ := doJSON(t, client, http.MethodGet, fmt.Sprintf("%s/quiz/%d/results", srv.URL, quizID), teacherTok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("get results failed: %d", st)
+	}
+	qStats := resBody["question_stats"].(map[string]any)
+	if qStats["1"].(map[string]any)["difficulty_index"].(float64) != 1.0 {
+		t.Fatalf("expected Q1 difficulty_index 1.0, got %+v", qStats["1"])
+	}
+}

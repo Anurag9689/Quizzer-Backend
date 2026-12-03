@@ -37,12 +37,17 @@ type UserDetails struct {
 
 type QuizEvent struct {
 	gorm.Model
-	QuizEventName string        `gorm:"not null;size:2048" json:"quiz_event_name"`
-	QuizJsonFile  string        `gorm:"not null;size:2048" json:"quiz_json_file"`
-	ChannelCode   *string       `gorm:"size:64;index" json:"channel_code"`
-	Status        string        `gorm:"size:32;default:pending" json:"status"`
-	UserID        uint          `gorm:"index" json:"user_id"`
-	EventResults  []EventResult `gorm:"constraint:OnUpdate:CASCADE,OnDelete:CASCADE;" json:"event_results,omitempty"`
+	QuizEventName    string          `gorm:"not null;size:2048" json:"quiz_event_name"`
+	QuizJsonFile     string          `gorm:"not null;size:2048" json:"quiz_json_file"`
+	ChannelCode      *string         `gorm:"size:64;index" json:"channel_code"`
+	Status           string          `gorm:"size:32;default:pending" json:"status"`
+	Course           string          `gorm:"size:128;index" json:"course"`
+	Tags             string          `gorm:"size:512" json:"tags"`
+	AccessPasscode   string          `gorm:"size:64" json:"access_passcode,omitempty"`
+	ScheduledStartAt *time.Time      `json:"scheduled_start_at,omitempty"`
+	RoomStateJSON    *datatypes.JSON `json:"-"`
+	UserID           uint            `gorm:"index" json:"user_id"`
+	EventResults     []EventResult   `gorm:"constraint:OnUpdate:CASCADE,OnDelete:CASCADE;" json:"event_results,omitempty"`
 }
 
 type EventResult struct {
@@ -82,6 +87,16 @@ type AuditLog struct {
 	TargetType  string          `gorm:"index;size:64" json:"target_type"`
 	TargetID    uint            `gorm:"index" json:"target_id"`
 	DetailsJSON *datatypes.JSON `json:"details_json"`
+}
+
+type QuestionBankItem struct {
+	gorm.Model
+	OwnerID      uint            `gorm:"index;not null" json:"owner_id"`
+	Title        string          `gorm:"not null;size:512" json:"title"`
+	Course       string          `gorm:"size:128;index" json:"course"`
+	Tags         string          `gorm:"size:512" json:"tags"`
+	QuestionType string          `gorm:"not null;size:32;index" json:"question_type"`
+	QuestionJSON *datatypes.JSON `json:"question_json"`
 }
 
 func (quizEvent *QuizEvent) GetQuizJsonFileMap() (map[string]any, error) {
