@@ -3,6 +3,7 @@ package socManager
 import (
 	"errors"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,6 +15,7 @@ type Client struct {
 	Conn     *websocket.Conn
 	UserID   uint
 	UserType string
+	IsHost   bool
 	writeMu  sync.Mutex
 }
 
@@ -41,13 +43,34 @@ type Room struct {
 	TeacherID      uint
 	EventStartTime int64
 	EventEndTime   int64
+	PausedAtMs     int64
+	RemainingMs    int64
+	TotalPausedMs  int64
+	PauseReason    string
 	StartQuiz      atomic.Bool
+	Paused         atomic.Bool
 	Ended          atomic.Bool
 	Clients        map[uint]*Client
 	Participants   map[uint]bool
 	Kicked         map[uint]bool
 	autoEndTimer   *time.Timer
 	mu             sync.RWMutex
+}
+
+type RoomSnapshot struct {
+	ChannelCode      string `json:"channel_code"`
+	QuizEventID      uint   `json:"quiz_event_id"`
+	TeacherID        uint   `json:"teacher_id"`
+	Started          bool   `json:"started"`
+	Paused           bool   `json:"paused"`
+	Ended            bool   `json:"ended"`
+	PauseReason      string `json:"pause_reason,omitempty"`
+	RemainingMs      int64  `json:"remaining_ms"`
+	StartTime        int64  `json:"start_time"`
+	EndTime          int64  `json:"end_time"`
+	ConnectedStudents int   `json:"connected_students"`
+	ConnectedHosts   int    `json:"connected_hosts"`
+	ParticipantCount int    `json:"participant_count"`
 }
 
 type Manager struct {
@@ -119,6 +142,59 @@ func (m *Manager) Reset() {
 	}
 }
 
+func (m *Manager) GetAllRoomsSnapshot() []RoomSnapshot {
+	m.mu.RLock()
+	rooms := make([]*Room, 0, len(m.Rooms))
+	for _, r := range m.Rooms {
+		if r != nil {
+			rooms = append(rooms, r)
+		}
+	}
+	m.mu.RUnlock()
+
+	snapshots := make([]RoomSnapshot, 0, len(rooms))
+	for _, r := range rooms {
+		r.mu.RLock()
+		students := 0
+		hosts := 0
+		for uid, c := range r.Clients {
+			if c == nil {
+				continue
+			}
+			if c.IsHost || uid == r.TeacherID {
+				hosts++
+			} else {
+				students++
+			}
+		}
+		remMs := r.RemainingMs
+		if !r.Paused.Load() && r.StartQuiz.Load() && !r.Ended.Load() && r.EventEndTime > 0 {
+			rem := r.EventEndTime - time.Now().UnixMilli()
+			if rem < 0 {
+				rem = 0
+			}
+			remMs = rem
+		}
+		snapshots = append(snapshots, RoomSnapshot{
+			ChannelCode:       r.ID,
+			QuizEventID:       r.QuizEventID,
+			TeacherID:         r.TeacherID,
+			Started:           r.StartQuiz.Load(),
+			Paused:            r.Paused.Load(),
+			Ended:             r.Ended.Load(),
+			PauseReason:       r.PauseReason,
+			RemainingMs:       remMs,
+			StartTime:         r.EventStartTime,
+			EndTime:           r.EventEndTime,
+			ConnectedStudents: students,
+			ConnectedHosts:    hosts,
+			ParticipantCount:  len(r.Participants),
+		})
+		r.mu.RUnlock()
+	}
+	return snapshots
+}
+
 func (r *Room) AddParticipant(userID uint) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -157,8 +233,8 @@ func (r *Room) GetConnectedStudentIDs() []uint {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	ids := make([]uint, 0, len(r.Clients))
-	for uid := range r.Clients {
-		if uid != r.TeacherID {
+	for uid, c := range r.Clients {
+		if c != nil && !c.IsHost && uid != r.TeacherID {
 			ids = append(ids, uid)
 		}
 	}
@@ -228,6 +304,54 @@ func (r *Room) CancelAutoEndTimer() {
 	}
 }
 
+func (r *Room) Pause(reason string) (remainingMs int64, pausedAtMs int64, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.StartQuiz.Load() || r.Ended.Load() || !r.Paused.CompareAndSwap(false, true) {
+		return 0, 0, false
+	}
+	if r.autoEndTimer != nil {
+		r.autoEndTimer.Stop()
+		r.autoEndTimer = nil
+	}
+	nowMs := time.Now().UnixMilli()
+	rem := r.EventEndTime - nowMs
+	if rem < 0 {
+		rem = 0
+	}
+	r.PausedAtMs = nowMs
+	r.RemainingMs = rem
+	r.PauseReason = strings.TrimSpace(reason)
+	return rem, nowMs, true
+}
+
+func (r *Room) Resume() (newEndMs int64, remainingMs int64, resumedAtMs int64, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.StartQuiz.Load() || r.Ended.Load() || !r.Paused.CompareAndSwap(true, false) {
+		return 0, 0, 0, false
+	}
+	nowMs := time.Now().UnixMilli()
+	rem := r.RemainingMs
+	if rem < 0 {
+		rem = 0
+	}
+	if r.PausedAtMs > 0 && nowMs > r.PausedAtMs {
+		r.TotalPausedMs += nowMs - r.PausedAtMs
+	}
+	r.PausedAtMs = 0
+	r.RemainingMs = 0
+	r.PauseReason = ""
+	r.EventEndTime = nowMs + rem
+	return r.EventEndTime, rem, nowMs, true
+}
+
+func (r *Room) GetPauseState() (paused bool, remainingMs int64, totalPausedMs int64, reason string) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.Paused.Load(), r.RemainingMs, r.TotalPausedMs, r.PauseReason
+}
+
 func (r *Room) sendToClients(targets []*Client, message any) {
 	for _, client := range targets {
 		if client == nil {
@@ -255,7 +379,20 @@ func (r *Room) BroadcastToStudents(message any) {
 	r.mu.RLock()
 	targets := make([]*Client, 0, len(r.Clients))
 	for uid, c := range r.Clients {
-		if uid != r.TeacherID {
+		if c != nil && !c.IsHost && uid != r.TeacherID {
+			targets = append(targets, c)
+		}
+	}
+	r.mu.RUnlock()
+
+	r.sendToClients(targets, message)
+}
+
+func (r *Room) BroadcastToHosts(message any) {
+	r.mu.RLock()
+	targets := make([]*Client, 0, len(r.Clients))
+	for uid, c := range r.Clients {
+		if c != nil && (c.IsHost || uid == r.TeacherID) {
 			targets = append(targets, c)
 		}
 	}
@@ -265,13 +402,7 @@ func (r *Room) BroadcastToStudents(message any) {
 }
 
 func (r *Room) SendToTeacher(message any) {
-	r.mu.RLock()
-	teacher := r.Clients[r.TeacherID]
-	r.mu.RUnlock()
-
-	if teacher != nil {
-		r.sendToClients([]*Client{teacher}, message)
-	}
+	r.BroadcastToHosts(message)
 }
 
 func (r *Room) SendToStudent(userID uint, message any) {
@@ -285,11 +416,11 @@ func (r *Room) SendToStudent(userID uint, message any) {
 }
 
 func (r *Room) KickStudent(userID uint) bool {
-	if userID == r.TeacherID {
+	r.mu.Lock()
+	if userID == r.TeacherID || (r.Clients[userID] != nil && r.Clients[userID].IsHost) {
+		r.mu.Unlock()
 		return false
 	}
-
-	r.mu.Lock()
 	wasPresent := r.Participants[userID] || r.Clients[userID] != nil
 	r.Kicked[userID] = true
 	delete(r.Participants, userID)

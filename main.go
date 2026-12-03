@@ -103,8 +103,23 @@ func NewRouter() http.Handler {
 	router.HandleFunc("/quiz/join", api.JoinQuizEvent).Methods("POST")
 	router.HandleFunc("/quiz/{id}", api.GetQuizDetail).Methods("GET")
 	router.HandleFunc("/quiz/{id}/start", api.StartQuiz).Methods("GET", "POST")
+	router.HandleFunc("/quiz/{id}/pause", api.PauseQuiz).Methods("POST")
+	router.HandleFunc("/quiz/{id}/resume", api.ResumeQuiz).Methods("POST")
+	router.HandleFunc("/quiz/{id}/settings", api.UpdateQuizSettings).Methods("PATCH")
 	router.HandleFunc("/quiz/{id}/end", api.EndQuiz).Methods("GET", "POST")
 	router.HandleFunc("/quiz/{id}/results", api.GetQuizResults).Methods("GET")
+
+	// Media upload & serving APIs
+	router.HandleFunc("/media/upload", api.UploadMediaHandler).Methods("POST")
+	router.HandleFunc("/media/list", api.ListMediaHandler).Methods("GET")
+	router.HandleFunc("/media/{uuid}", api.ServeMediaHandler).Methods("GET")
+	router.HandleFunc("/media/{uuid}", api.DeleteMediaHandler).Methods("DELETE")
+
+	// Admin overview, live monitoring & audit logs
+	router.HandleFunc("/admin/overview", api.AdminOverviewHandler).Methods("GET")
+	router.HandleFunc("/admin/rooms/live", api.AdminLiveRoomsHandler).Methods("GET")
+	router.HandleFunc("/admin/audit-logs", api.AdminAuditLogsHandler).Methods("GET")
+	router.HandleFunc("/admin/users/{id}/activity", api.AdminUserInspectorHandler).Methods("GET")
 
 	// Student APIs
 	router.HandleFunc("/student/results", api.GetStudentResults).Methods("GET")

@@ -1,9 +1,11 @@
 package api
 
 import (
+	"encoding/json"
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"OnlineQuizSystem/db"
@@ -162,9 +164,203 @@ func EndQuiz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	utils.RecordAudit(user, "quiz.end", "quiz_event", quiz.ID, nil)
+
 	utils.WriteJSON(w, http.StatusOK, map[string]any{
 		"status":      "quiz finalized",
 		"quiz_id":     quiz.ID,
 		"leaderboard": leaderboard,
+	})
+}
+
+func PauseQuiz(w http.ResponseWriter, r *http.Request) {
+	user, status, err := utils.AuthorizeUser(r)
+	if err != nil {
+		utils.WriteError(w, status, err.Error())
+		return
+	}
+
+	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	if err != nil || quizID <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
+		return
+	}
+
+	var quizEvent models.QuizEvent
+	if err := db.DB.First(&quizEvent, "id = ?", quizID).Error; err != nil {
+		utils.WriteError(w, http.StatusNotFound, "Quiz not found")
+		return
+	}
+	if quizEvent.UserID != user.ID && user.UserType != "admin" {
+		utils.WriteError(w, http.StatusForbidden, "Forbidden: you did not create this event")
+		return
+	}
+
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	req.Reason = strings.TrimSpace(req.Reason)
+
+	channelCode := ""
+	if quizEvent.ChannelCode != nil {
+		channelCode = *quizEvent.ChannelCode
+	}
+	room, exists := socManager.GetManager().GetRoom(channelCode)
+	if !exists || room == nil {
+		utils.WriteError(w, http.StatusNotFound, "Active room not found for this quiz event")
+		return
+	}
+
+	remainingMs, pausedAtMs, ok := room.Pause(req.Reason)
+	if !ok {
+		utils.WriteError(w, http.StatusBadRequest, "Quiz cannot be paused (must be active and not already paused or ended)")
+		return
+	}
+
+	quizJson, err := quizEvent.GetQuizJsonFileMap()
+	if err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Unable to read quiz JSON file: "+err.Error())
+		return
+	}
+
+	quizJson["status"] = "paused"
+	quizEvent.Status = "paused"
+	if _, err := quizEvent.SetQuizJsonFileMap(quizJson); err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to persist paused state")
+		return
+	}
+	if err := db.DB.Save(&quizEvent).Error; err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to update quiz status")
+		return
+	}
+
+	utils.RecordAudit(user, "quiz.pause", "quiz_event", quizEvent.ID, map[string]any{
+		"reason":       req.Reason,
+		"remaining_ms": remainingMs,
+	})
+
+	room.BroadcastAll(map[string]any{
+		"type": sockets.MsgTypePauseQuiz,
+		"payload": map[string]any{
+			"quiz_id":      quizEvent.ID,
+			"paused_at":    pausedAtMs,
+			"remaining_ms": remainingMs,
+			"reason":       req.Reason,
+		},
+	})
+
+	utils.WriteJSON(w, http.StatusOK, map[string]any{
+		"status":       "paused",
+		"quiz_id":      quizEvent.ID,
+		"paused_at":    pausedAtMs,
+		"remaining_ms": remainingMs,
+		"reason":       req.Reason,
+	})
+}
+
+func ResumeQuiz(w http.ResponseWriter, r *http.Request) {
+	user, status, err := utils.AuthorizeUser(r)
+	if err != nil {
+		utils.WriteError(w, status, err.Error())
+		return
+	}
+
+	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	if err != nil || quizID <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
+		return
+	}
+
+	var quizEvent models.QuizEvent
+	if err := db.DB.First(&quizEvent, "id = ?", quizID).Error; err != nil {
+		utils.WriteError(w, http.StatusNotFound, "Quiz not found")
+		return
+	}
+	if quizEvent.UserID != user.ID && user.UserType != "admin" {
+		utils.WriteError(w, http.StatusForbidden, "Forbidden: you did not create this event")
+		return
+	}
+
+	channelCode := ""
+	if quizEvent.ChannelCode != nil {
+		channelCode = *quizEvent.ChannelCode
+	}
+	room, exists := socManager.GetManager().GetRoom(channelCode)
+	if !exists || room == nil {
+		utils.WriteError(w, http.StatusNotFound, "Active room not found for this quiz event")
+		return
+	}
+
+	newEndMs, remainingMs, resumedAtMs, ok := room.Resume()
+	if !ok {
+		utils.WriteError(w, http.StatusBadRequest, "Quiz is not currently paused")
+		return
+	}
+
+	if remainingMs <= 0 {
+		leaderboard, endErr := sockets.FinalizeAndBroadcastEnd(quizEvent, room)
+		if endErr != nil {
+			utils.WriteError(w, http.StatusInternalServerError, "Failed to finalize expired quiz: "+endErr.Error())
+			return
+		}
+		utils.RecordAudit(user, "quiz.end", "quiz_event", quizEvent.ID, map[string]any{"via": "resume_expired"})
+		utils.WriteJSON(w, http.StatusOK, map[string]any{
+			"status":      "quiz finalized",
+			"quiz_id":     quizEvent.ID,
+			"leaderboard": leaderboard,
+		})
+		return
+	}
+
+	quizJson, err := quizEvent.GetQuizJsonFileMap()
+	if err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Unable to read quiz JSON file: "+err.Error())
+		return
+	}
+
+	quizJson["status"] = "active"
+	quizJson["event_end_time"] = newEndMs
+	quizEvent.Status = "active"
+	if _, err := quizEvent.SetQuizJsonFileMap(quizJson); err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to persist resumed quiz state")
+		return
+	}
+	if err := db.DB.Save(&quizEvent).Error; err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to update quiz status")
+		return
+	}
+
+	eventCopy := quizEvent
+	room.SetAutoEndTimer(time.Duration(remainingMs)*time.Millisecond, func() {
+		log.Printf("Auto-ending resumed quiz %d after remaining %dms timer", eventCopy.ID, remainingMs)
+		if _, endErr := sockets.FinalizeAndBroadcastEnd(eventCopy, room); endErr != nil {
+			log.Printf("Auto-end quiz %d failed: %v", eventCopy.ID, endErr)
+		}
+	})
+
+	utils.RecordAudit(user, "quiz.resume", "quiz_event", quizEvent.ID, map[string]any{
+		"end_time":     newEndMs,
+		"remaining_ms": remainingMs,
+	})
+
+	room.BroadcastAll(map[string]any{
+		"type": sockets.MsgTypeResumeQuiz,
+		"payload": map[string]any{
+			"quiz_id":      quizEvent.ID,
+			"end_time":     newEndMs,
+			"resumed_at":   resumedAtMs,
+			"remaining_ms": remainingMs,
+		},
+	})
+
+	utils.WriteJSON(w, http.StatusOK, map[string]any{
+		"status":       "active",
+		"quiz_id":      quizEvent.ID,
+		"end_time":     newEndMs,
+		"resumed_at":   resumedAtMs,
+		"remaining_ms": remainingMs,
 	})
 }

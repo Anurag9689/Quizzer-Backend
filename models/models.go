@@ -55,6 +55,35 @@ type EventResult struct {
 	User          *User           `gorm:"foreignKey:UserID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;" json:"user,omitempty"`
 }
 
+type MediaAsset struct {
+	gorm.Model
+	UUID         string `gorm:"uniqueIndex;not null;size:64" json:"uuid"`
+	OwnerID      uint   `gorm:"index;not null" json:"owner_id"`
+	OriginalName string `gorm:"not null;size:512" json:"original_name"`
+	StoredPath   string `gorm:"not null;size:1024" json:"-"`
+	MimeType     string `gorm:"not null;size:128" json:"mime_type"`
+	MediaKind    string `gorm:"not null;size:32" json:"media_kind"`
+	SizeBytes    int64  `json:"size_bytes"`
+	URL          string `gorm:"-" json:"url"`
+}
+
+func (m *MediaAsset) AfterFind(_ *gorm.DB) error {
+	if m.UUID != "" {
+		m.URL = "/media/" + m.UUID
+	}
+	return nil
+}
+
+type AuditLog struct {
+	gorm.Model
+	ActorID     uint            `gorm:"index;not null" json:"actor_id"`
+	ActorEmail  string          `gorm:"size:256" json:"actor_email"`
+	Action      string          `gorm:"index;not null;size:64" json:"action"`
+	TargetType  string          `gorm:"index;size:64" json:"target_type"`
+	TargetID    uint            `gorm:"index" json:"target_id"`
+	DetailsJSON *datatypes.JSON `json:"details_json"`
+}
+
 func (quizEvent *QuizEvent) GetQuizJsonFileMap() (map[string]any, error) {
 	fileData, err := os.ReadFile(quizEvent.QuizJsonFile)
 	if err != nil {

@@ -37,3 +37,4 @@ go.work.sum
 *.sqlite
 *.sqlite3
 quiz_jsons/
+uploads/

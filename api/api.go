@@ -451,7 +451,8 @@ func UpdateCurrentUserProfileHandler(w http.ResponseWriter, r *http.Request) {
 /* ######################################## USER MODEL FUNCTIONS ######################################## */
 
 func CreateUserHandler(w http.ResponseWriter, r *http.Request) {
-	if _, ok := requireAdmin(w, r); !ok {
+	adminUser, ok := requireAdmin(w, r)
+	if !ok {
 		return
 	}
 
@@ -503,6 +504,11 @@ func CreateUserHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	utils.RecordAudit(adminUser, "admin.user_create", "user", newUser.ID, map[string]any{
+		"email":     newUser.Email,
+		"user_type": newUser.UserType,
+	})
+
 	utils.WriteJSON(w, http.StatusCreated, newUser)
 }
 
@@ -553,7 +559,8 @@ func RetrieveUserDetailHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func UpdateUserPatchHandler(w http.ResponseWriter, r *http.Request) {
-	if _, ok := requireAdmin(w, r); !ok {
+	adminUser, ok := requireAdmin(w, r)
+	if !ok {
 		return
 	}
 
@@ -614,6 +621,7 @@ func UpdateUserPatchHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	utils.RecordAudit(adminUser, "admin.user_update", "user", uint(id), nil)
 	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "User updated successfully"})
 }
 
@@ -638,6 +646,7 @@ func SoftDeleteUserHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	utils.RecordAudit(admin, "admin.user_delete", "user", uint(id), nil)
 	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "User soft-deleted successfully"})
 }
 
@@ -924,6 +933,7 @@ func UpdateQuizEventPatchHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	utils.RecordAudit(user, "quiz_event.update", "quiz_event", uint(id), nil)
 	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "QuizEvent updated successfully"})
 }
 
@@ -956,6 +966,7 @@ func SoftDeleteQuizEventHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	utils.RecordAudit(user, "quiz_event.delete", "quiz_event", uint(id), nil)
 	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "QuizEvent soft-deleted successfully"})
 }
 
@@ -1040,7 +1051,8 @@ func RetrieveEventResultDetailHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func UpdateEventResultPatchHandler(w http.ResponseWriter, r *http.Request) {
-	if _, ok := requireAdmin(w, r); !ok {
+	adminUser, ok := requireAdmin(w, r)
+	if !ok {
 		return
 	}
 
@@ -1078,11 +1090,13 @@ func UpdateEventResultPatchHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	utils.RecordAudit(adminUser, "event_result.update", "event_result", uint(id), nil)
 	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "EventResult updated successfully"})
 }
 
 func SoftDeleteEventResultHandler(w http.ResponseWriter, r *http.Request) {
-	if _, ok := requireAdmin(w, r); !ok {
+	adminUser, ok := requireAdmin(w, r)
+	if !ok {
 		return
 	}
 
@@ -1097,5 +1111,6 @@ func SoftDeleteEventResultHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	utils.RecordAudit(adminUser, "event_result.delete", "event_result", uint(id), nil)
 	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "EventResult soft-deleted successfully"})
 }

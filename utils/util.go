@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"math"
 	"net/http"
 	"net/smtp"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,9 +20,144 @@ import (
 	"OnlineQuizSystem/socManager"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/microcosm-cc/bluemonday"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
+
+type QuizSettings struct {
+	AllowStudentReview bool `json:"allow_student_review"`
+	ShowCorrectAnswers bool `json:"show_correct_answers"`
+	ShowExplanations   bool `json:"show_explanations"`
+	ShowLeaderboard    bool `json:"show_leaderboard"`
+}
+
+func DefaultQuizSettings() QuizSettings {
+	return QuizSettings{
+		AllowStudentReview: false,
+		ShowCorrectAnswers: true,
+		ShowExplanations:   true,
+		ShowLeaderboard:    true,
+	}
+}
+
+func ExtractQuizSettings(quizData map[string]any) QuizSettings {
+	settings := DefaultQuizSettings()
+	if quizData == nil {
+		return settings
+	}
+	raw, ok := quizData["settings"].(map[string]any)
+	if !ok {
+		return settings
+	}
+	if b, ok := raw["allow_student_review"].(bool); ok {
+		settings.AllowStudentReview = b
+	}
+	if b, ok := raw["show_correct_answers"].(bool); ok {
+		settings.ShowCorrectAnswers = b
+	}
+	if b, ok := raw["show_explanations"].(bool); ok {
+		settings.ShowExplanations = b
+	}
+	if b, ok := raw["show_leaderboard"].(bool); ok {
+		settings.ShowLeaderboard = b
+	}
+	return settings
+}
+
+func SettingsToMap(s QuizSettings) map[string]any {
+	return map[string]any{
+		"allow_student_review": s.AllowStudentReview,
+		"show_correct_answers": s.ShowCorrectAnswers,
+		"show_explanations":    s.ShowExplanations,
+		"show_leaderboard":     s.ShowLeaderboard,
+	}
+}
+
+var (
+	richHTMLPolicy   = buildRichHTMLPolicy()
+	strictTextPolicy = bluemonday.StrictPolicy()
+)
+
+func buildRichHTMLPolicy() *bluemonday.Policy {
+	p := bluemonday.NewPolicy()
+	p.AllowURLSchemes("http", "https")
+	p.AllowRelativeURLs(true)
+	p.AllowElements(
+		"p", "br", "h1", "h2", "h3", "h4", "h5", "h6",
+		"strong", "b", "em", "i", "u", "s", "sub", "sup",
+		"ul", "ol", "li", "blockquote", "pre", "code",
+		"span", "div", "table", "thead", "tbody", "tr", "th", "td",
+		"hr", "a", "img", "audio", "video", "source", "iframe",
+		"figure", "figcaption", "mark",
+	)
+	p.AllowAttrs("class").Globally()
+	p.AllowStyles("color", "background-color", "text-align", "width", "max-width", "height").Globally()
+
+	p.AllowAttrs("href", "target", "rel").OnElements("a")
+	p.RequireNoFollowOnLinks(true)
+
+	p.AllowAttrs("src", "alt", "title", "width", "height").OnElements("img")
+	p.AllowAttrs("src", "controls", "preload", "title", "data-max-plays", "data-media-kind", "data-width", "data-caption").OnElements("audio")
+	p.AllowAttrs("src", "controls", "preload", "width", "height", "poster", "title", "data-media-kind", "data-width", "data-caption").OnElements("video")
+	p.AllowAttrs("src", "type").OnElements("source")
+	p.AllowAttrs("width", "height", "title", "allowfullscreen", "frameborder", "allow").OnElements("iframe")
+	p.AllowAttrs("src").Matching(
+		regexp.MustCompile(`^(/media/[a-zA-Z0-9_-]+|https://(www\.youtube\.com/embed/|www\.youtube-nocookie\.com/embed/|player\.vimeo\.com/video/)[^\s"'<>]+)$`),
+	).OnElements("iframe")
+	p.AllowAttrs("colspan", "rowspan").OnElements("td", "th")
+	p.AllowAttrs(
+		"src", "title", "data-type", "data-latex", "data-display",
+		"data-src", "data-kind", "data-media-kind", "data-title",
+		"data-width", "data-caption", "data-max-plays",
+	).OnElements("span", "div")
+
+	return p
+}
+
+func SanitizeRichHTML(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	return richHTMLPolicy.Sanitize(trimmed)
+}
+
+func StripHTMLToPlainText(raw string) string {
+	stripped := strictTextPolicy.Sanitize(raw)
+	unescaped := html.UnescapeString(stripped)
+	return strings.TrimSpace(strings.Join(strings.Fields(unescaped), " "))
+}
+
+func RecordAudit(actor *models.User, action, targetType string, targetID uint, details map[string]any) {
+	if db.DB == nil {
+		return
+	}
+	var actorID uint
+	actorEmail := ""
+	if actor != nil {
+		actorID = actor.ID
+		actorEmail = actor.Email
+	}
+	var detailsPtr *datatypes.JSON
+	if len(details) > 0 {
+		if raw, err := json.Marshal(details); err == nil {
+			j := datatypes.JSON(raw)
+			detailsPtr = &j
+		}
+	}
+	entry := models.AuditLog{
+		ActorID:     actorID,
+		ActorEmail:  actorEmail,
+		Action:      action,
+		TargetType:  targetType,
+		TargetID:    targetID,
+		DetailsJSON: detailsPtr,
+	}
+	if err := db.DB.Create(&entry).Error; err != nil {
+		log.Printf("Warning: failed to write audit log (%s): %v", action, err)
+	}
+}
 
 func WriteJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -213,6 +350,8 @@ func SanitizeQuizForStudent(quizData map[string]any) map[string]any {
 				continue
 			}
 			delete(qMap, "correct_answer")
+			delete(qMap, "explanation")
+			delete(qMap, "explanation_html")
 			if opts, ok := qMap["options"].([]any); ok {
 				for _, opt := range opts {
 					if optMap, ok := opt.(map[string]any); ok {
@@ -370,6 +509,10 @@ func FinalizeQuiz(quizEventID uint, channelCode string, store *SessionStore) ([]
 			if endMs > 0 {
 				quizData["event_end_time"] = endMs
 			}
+			_, _, totalPausedMs, _ := room.GetPauseState()
+			if totalPausedMs > 0 {
+				quizData["total_paused_ms"] = totalPausedMs
+			}
 			participantIDs = room.GetParticipantIDs()
 		}
 	}
@@ -474,12 +617,16 @@ func BuildLeaderboard(quizEventID uint) ([]LeaderboardEntry, error) {
 }
 
 type QuestionBreakdownItem struct {
-	QuestionID     int    `json:"question_id"`
-	Text           string `json:"text"`
-	Type           string `json:"type"`
-	Correct        bool   `json:"correct"`
-	PointsEarned   int    `json:"points_earned"`
-	PointsPossible int    `json:"points_possible"`
+	QuestionID     int     `json:"question_id"`
+	Text           string  `json:"text"`
+	Type           string  `json:"type"`
+	Correct        bool    `json:"correct"`
+	Unanswered     bool    `json:"unanswered"`
+	PointsEarned   int     `json:"points_earned"`
+	PointsPossible int     `json:"points_possible"`
+	StudentAnswer  any     `json:"student_answer,omitempty"`
+	CorrectAnswer  any     `json:"correct_answer,omitempty"`
+	TimeTakenSec   float64 `json:"time_taken_sec,omitempty"`
 }
 
 func CalculateResults(answers map[int]QuizAnswer, quizData map[string]any) (int, map[string]any) {
@@ -504,6 +651,7 @@ func CalculateResults(answers map[int]QuizAnswer, quizData map[string]any) (int,
 
 	score := 0
 	startMs, _ := toInt64(quizData["event_start_time"])
+	totalPausedMs, _ := toInt64(quizData["total_paused_ms"])
 	questions, _ := quizData["questions"].([]any)
 	analytics.TotalQuestions = len(questions)
 
@@ -526,8 +674,28 @@ func CalculateResults(answers map[int]QuizAnswer, quizData map[string]any) (int,
 
 		ans, exists := answers[qID]
 		isCorrect := false
+		unanswered := !exists || ans.Answer == nil
+		if !unanswered {
+			if sliceVal, ok := ans.Answer.([]any); ok && len(sliceVal) == 0 {
+				unanswered = true
+			} else if sliceStr, ok := ans.Answer.([]string); ok && len(sliceStr) == 0 {
+				unanswered = true
+			} else if strVal, ok := ans.Answer.(string); ok && strings.TrimSpace(strVal) == "" {
+				unanswered = true
+			}
+		}
 
-		if exists && ans.Answer != nil {
+		var correctAnswerVal any
+		var timeTakenSec float64
+
+		switch qType {
+		case "mcq", "msq":
+			correctAnswerVal = extractCorrectOptionOriginals(qMap)
+		case "numeric":
+			correctAnswerVal = qMap["correct_answer"]
+		}
+
+		if !unanswered {
 			switch qType {
 			case "mcq":
 				correctOpts := extractCorrectOptionSet(qMap)
@@ -563,8 +731,12 @@ func CalculateResults(answers map[int]QuizAnswer, quizData map[string]any) (int,
 			}
 
 			if startMs > 0 && ans.Timestamp >= startMs {
-				elapsed := float64(ans.Timestamp-startMs) / 1000.0
-				analytics.TimeStats[qID] = math.Round(elapsed*100) / 100
+				elapsed := float64(ans.Timestamp-startMs-totalPausedMs) / 1000.0
+				if elapsed < 0 {
+					elapsed = 0
+				}
+				timeTakenSec = math.Round(elapsed*100) / 100
+				analytics.TimeStats[qID] = timeTakenSec
 			}
 		}
 
@@ -577,13 +749,22 @@ func CalculateResults(answers map[int]QuizAnswer, quizData map[string]any) (int,
 			analytics.WrongCount++
 		}
 
+		var studentAnsVal any
+		if !unanswered {
+			studentAnsVal = ans.Answer
+		}
+
 		analytics.QuestionBreakdown = append(analytics.QuestionBreakdown, QuestionBreakdownItem{
 			QuestionID:     qID,
 			Text:           qText,
 			Type:           qType,
 			Correct:        isCorrect,
+			Unanswered:     unanswered,
 			PointsEarned:   earned,
 			PointsPossible: points,
+			StudentAnswer:  studentAnsVal,
+			CorrectAnswer:  correctAnswerVal,
+			TimeTakenSec:   timeTakenSec,
 		})
 	}
 
@@ -592,6 +773,26 @@ func CalculateResults(answers map[int]QuizAnswer, quizData map[string]any) (int,
 		return score, map[string]any{}
 	}
 	return score, mapified
+}
+
+func extractCorrectOptionOriginals(qMap map[string]any) []string {
+	out := make([]string, 0)
+	opts, ok := qMap["options"].([]any)
+	if !ok {
+		return out
+	}
+	for _, opt := range opts {
+		optMap, ok := opt.(map[string]any)
+		if !ok {
+			continue
+		}
+		if toBool(optMap["correct"]) {
+			if txt, ok := optMap["option"].(string); ok && strings.TrimSpace(txt) != "" {
+				out = append(out, txt)
+			}
+		}
+	}
+	return out
 }
 
 func extractCorrectOptionSet(qMap map[string]any) map[string]bool {

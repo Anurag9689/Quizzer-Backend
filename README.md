@@ -1,45 +1,40 @@
 # Quizzer Backend
 
-Go HTTP + WebSocket backend for **Quizzer**, a real-time online quiz platform with **Admin**, **Teacher**, and **Student** roles, OTP email workflows, live quiz hosting, auto-grading (MCQ, MSQ, Numeric), and leaderboards.
+Go HTTP + WebSocket backend for **Quizzer**, a real-time online quiz platform with **Admin** (hierarchical full-platform supervisor & co-host), **Teacher**, and **Student** roles, OTP workflows, live pause/resume controls, rich multimedia/LaTeX sanitization, auto-grading, and teacher-controlled post-quiz review.
 
 - **Companion Frontend:** `Quizzer-Frontend` (React + Vite)
 
 ## Key Features
 
-- **Role-Based Auth & OTP Lifecycle:** Registration with 6-digit OTP verification (`/register`, `/verify-email`), JWT authentication (`/login`), forgot/change password with OTP (`/forgot-password`, `/change-password`), and self-service profile updates (`/user/profile`).
-- **Flexible Storage Backends:** Zero-setup pure-Go SQLite (`DB_DRIVER=sqlite` via `github.com/glebarez/sqlite`) for local development and tests, or MySQL (`DB_DRIVER=mysql` via `gorm.io/driver/mysql`) for production deployments.
-- **Teacher Quiz Lifecycle:** Create quiz events with JSON definitions (`MCQ`, `MSQ`, `Numeric` questions, configurable points and duration), generate room channel codes, start/end quizzes manually or via auto-expiration timer, monitor participants live, and fetch ranked analytics (`GET /quiz/{id}/results`).
-- **Student Participation & Scoring:** Join rooms via channel code (`POST /quiz/join` with answer-sanitized question payloads), submit answers over WebSockets in real time, receive immediate acknowledgments (`answer_ack`), and view historical attempts (`GET /student/results`).
-- **Real-Time WebSocket Rooms (`/ws`):** Gorilla WebSocket room manager (`socManager`) supporting live participant updates (`students_update`), per-question progress (`answer_update`), mid-quiz reconnect state recovery, teacher kick enforcement (`remove_clients` / `remove_client`), and synchronized leaderboard broadcasts (`end_quiz_event`).
-- **Admin CRUD APIs:** Protected admin-only management endpoints for `User`, `UserDetails`, `QuizEvent`, and `EventResult`, including `include_deleted=true` listing and soft-delete restoration (`deleted_at: null`).
-
-## Tech Stack
-
-- **Language:** Go `1.23+`
-- **Routing & Realtime:** `github.com/gorilla/mux`, `github.com/gorilla/websocket`
-- **ORM & Databases:** `gorm.io/gorm`, `gorm.io/datatypes`, `github.com/glebarez/sqlite`, `gorm.io/driver/mysql`
-- **Auth & Security:** `github.com/golang-jwt/jwt/v5`, `golang.org/x/crypto` (`bcrypt`), `crypto/rand` OTPs
+- **Role-Based Auth & OTP Lifecycle:** Registration with 6-digit OTP verification (`/register`, `/verify-email`), JWT authentication (`/login`), forgot/change password with OTP (`/forgot-password`, `/change-password`), and profile management (`/user/profile`).
+- **Hierarchical Admin & Co-Host Privileges:** Platform overview KPIs (`/admin/overview`), live room registry (`/admin/rooms/live`), cross-teacher Co-Host WebSocket access (`/ws`), user activity inspector (`/admin/users/{id}/activity`), filterable audit log (`/admin/audit-logs`), and full CRUD + soft-delete restore across Users, Quiz Events, Event Results, and Media Assets.
+- **Live Pause & Resume Lockout:** Teachers and Admins can pause an active quiz (`POST /quiz/{id}/pause` with an optional announcement reason) and resume (`POST /quiz/{id}/resume`), freezing the countdown timer, shifting `autoEndTimer`, subtracting paused durations from question timing stats, and rejecting student WebSocket answer frames (`QUIZ_PAUSED`) until resumed.
+- **Teacher-Controlled Post-Quiz Student Review:** Per-quiz visibility settings (`PATCH /quiz/{id}/settings` controlling `allow_student_review`, `show_correct_answers`, `show_explanations`, `show_leaderboard`) strictly enforced server-side in `GET /quiz/{id}`, WebSocket payloads, and `GET /quiz/{id}/results`.
+- **Rich Question HTML Sanitization & Local Media Engine:** Server-side `bluemonday` HTML/LaTeX/media sanitization on save, paired with validated multipart media uploads (`POST /media/upload`, `GET /media/{uuid}`, `GET /media/list`, `DELETE /media/{uuid}`) supporting PNG, JPEG, GIF, WEBP, SVG (with CSP `sandbox` headers), MP4/WebM/OGV video, MP3/WAV/OGG/M4A audio, and PDF documents with HTTP `Range` support.
+- **Flexible Storage Backends:** Zero-setup pure-Go SQLite (`DB_DRIVER=sqlite` via `github.com/glebarez/sqlite`) for local development and tests, or MySQL (`DB_DRIVER=mysql` via `gorm.io/driver/mysql`).
 
 ## Project Structure
 
 ```text
 backend/
-├── .env.example        # Environment configuration template (SQLite or MySQL)
+├── .env.example        # Environment configuration template (SQLite/MySQL, media upload dir)
 ├── .gitignore
 ├── README.md
 ├── go.mod / go.sum
 ├── main.go             # Router, CORS middleware, /health, HTTP server entrypoint
-├── main_test.go        # Auth/OTP, RBAC, grading unit, and live WS end-to-end tests
+├── main_test.go        # Auth/OTP, RBAC, pause/resume, review gating, admin co-host, media & WS tests
 ├── api/
-│   ├── api.go          # Auth, OTP, profile, and Admin CRUD handlers
-│   ├── quiz.go         # Quiz detail and leaderboard/question analytics handlers
-│   ├── student.go      # Room join and student result history handlers
-│   └── teacher.go      # Quiz creation, listing, start/end lifecycle handlers
+│   ├── admin.go        # Admin overview, live room telemetry, user inspector & audit log handlers
+│   ├── api.go          # Auth, OTP, profile, audit logging & Admin CRUD handlers
+│   ├── media.go        # Media upload validation, local storage, Range serving & SVG sandboxing
+│   ├── quiz.go         # Start, Pause, Resume, and End quiz lifecycle handlers
+│   ├── student.go      # Room join (with host self-join guard) and student history handlers
+│   └── teacher.go      # Rich quiz creation, settings updates, detail, and review-gated results
 ├── db/db.go            # GORM initialization (SQLite & MySQL) and AutoMigrate
-├── models/models.go    # User, UserDetails, QuizEvent, EventResult + quiz JSON I/O
-├── socManager/         # Thread-safe room/client registry, kick & timer management
-├── sockets/handler.go  # Authenticated WebSocket handler & end-of-quiz finalizer
-└── utils/util.go       # JWT helpers, response helpers, grading, and leaderboard builder
+├── models/models.go    # User, UserDetails, QuizEvent, EventResult, MediaAsset, AuditLog
+├── socManager/         # Thread-safe room/multi-host registry, kick & pause/resume timers
+├── sockets/handler.go  # Authenticated WebSocket handler, pause enforcement & finalizer
+└── utils/util.go       # JWT, bluemonday HTML sanitizer, audit writer, grading & leaderboard
 ```
 
 ## Quick Start
@@ -50,19 +45,18 @@ backend/
    cp .env.example .env
    ```
 
-   With the defaults in `.env.example` (`DB_DRIVER=sqlite`, `SEND_OTP_FLAG=no`), no external database or SMTP server is required for local development.
+   With `.env.example` defaults (`DB_DRIVER=sqlite`, `SEND_OTP_FLAG=no`), no external database or SMTP server is required for local development.
 
-2. **Install dependencies and start the server:**
+2. **Start the server:**
 
    ```bash
-   go mod download
    go run .
    ```
 
-   The API and WebSocket server listens on `:${PORT}` (default `:8080`). Verify with:
+   Or force SQLite for a single run when `.env` points to MySQL:
 
    ```bash
-   curl http://localhost:8080/health
+   DB_DRIVER=sqlite go run .
    ```
 
 ## Environment Variables (`.env.example`)
@@ -70,13 +64,15 @@ backend/
 | Variable | Default | Description |
 |---|---|---|
 | `DB_DRIVER` | `sqlite` | Database backend: `sqlite` or `mysql` |
-| `SQLITE_PATH` | `quizzer.db` | File path when `DB_DRIVER=sqlite` |
-| `DB_USER`, `DB_PASS`, `DB_HOST`, `DB_PORT`, `DB_NAME` | — | MySQL connection settings when `DB_DRIVER=mysql` |
-| `EMAIL_FROM`, `EMAIL_PASSWORD`, `EMAIL_HOST`, `EMAIL_PORT` | — | SMTP settings for OTP delivery |
-| `SEND_OTP_FLAG` | `no` | Set to `yes` to send OTP emails via SMTP; otherwise returns OTP in API JSON for local dev |
+| `SQLITE_PATH` | `quizzer.db` | SQLite database file path |
+| `DB_USER`, `DB_PASS`, `DB_HOST`, `DB_PORT`, `DB_NAME` | — | MySQL connection settings |
+| `EMAIL_FROM`, `EMAIL_PASSWORD`, `EMAIL_HOST`, `EMAIL_PORT` | — | SMTP settings for OTP emails |
+| `SEND_OTP_FLAG` | `no` | `yes` sends via SMTP; otherwise returns OTP in API JSON for dev |
 | `SECRET_KEY` | — | HMAC signing secret for JWT authentication |
-| `ADMIN_KEY` | — | Secret key required to self-register as `admin` |
-| `QUIZ_JSONS_DIR` | `quiz_jsons` | Directory where quiz definition JSON files are stored |
+| `ADMIN_KEY` | — | Secret key required for admin self-registration |
+| `QUIZ_JSONS_DIR` | `quiz_jsons` | Directory storing quiz JSON definitions |
+| `MEDIA_UPLOAD_DIR` | `uploads` | Directory storing uploaded image/SVG/video/audio/PDF assets |
+| `MAX_UPLOAD_MB` | `25` | Maximum media upload size in MiB |
 | `DOMAIN`, `PORT` | `0.0.0.0`, `8080` | Server bind host/port |
 | `CORS_ALLOWED_ORIGINS` | `*` | Comma-separated allowed origins (or `*`) |
 
@@ -86,19 +82,18 @@ backend/
 |---|---|
 | **Health** | `GET /health` |
 | **Auth & Profile** | `POST /register`, `POST /verify-email`, `POST /login`, `POST /forgot-password`, `POST /change-password`, `GET /user/profile`, `PUT/PATCH /user/profile` |
-| **Teacher & Quiz** | `GET /teacher/quiz-events`, `POST /quiz`, `GET /quiz/{id}`, `POST /quiz/{id}/start`, `POST /quiz/{id}/end`, `GET /quiz/{id}/results` |
+| **Teacher & Quiz** | `GET /teacher/quiz-events`, `POST /quiz`, `GET /quiz/{id}`, `PATCH /quiz/{id}/settings`, `POST /quiz/{id}/start`, `POST /quiz/{id}/pause`, `POST /quiz/{id}/resume`, `POST /quiz/{id}/end`, `GET /quiz/{id}/results` |
+| **Media Assets** | `POST /media/upload`, `GET /media/list`, `GET /media/{uuid}`, `DELETE /media/{uuid}` |
 | **Student** | `POST /quiz/join`, `GET /student/results` |
-| **Admin CRUD** | `POST/GET/PATCH/DELETE` under `/user/*`, `/user-detail/*`, `/quiz-event/*`, `/event-result/*` |
+| **Admin Hierarchy** | `GET /admin/overview`, `GET /admin/rooms/live`, `GET /admin/audit-logs`, `GET /admin/users/{id}/activity`, plus `/user/*`, `/user-detail/*`, `/quiz-event/*`, `/event-result/*` |
 
 ## WebSocket Protocol (`/ws?channel_code=<code>&token=<jwt>`)
 
-- **Client -> Server:** `get_clients` (host), `remove_clients` (host kick list), `answer` (student per-question answer), `exit_event` (student leave)
-- **Server -> Client:** `room_joined`, `students_update`, `start_quiz_event` (sanitized questions + `start_time`/`end_time`), `answer_ack`, `answer_update` (to host), `remove_client`, `end_quiz_event` (final ranked leaderboard), `error`
+- **Client -> Server:** `get_clients` (host), `remove_clients` (host kick), `answer` (student per-question submission; rejected with `QUIZ_PAUSED` while paused), `exit_event`
+- **Server -> Client:** `room_joined` (includes `is_host` & pause state), `students_update`, `start_quiz_event`, `pause_quiz_event`, `resume_quiz_event`, `answer_ack`, `answer_update` (broadcast to hosts), `remove_client`, `end_quiz_event`, `error`
 
 ## Running Tests
 
-Run the full test suite (Auth/OTP, RBAC, scoring engine, and live WebSocket end-to-end lifecycle) with the Go race detector:
-
 ```bash
-go test -race -v ./...
+go test -race -count=1 -v ./...
 ```

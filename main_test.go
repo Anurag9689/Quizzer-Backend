@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -27,6 +29,7 @@ func setupTestServer(t *testing.T) *httptest.Server {
 	t.Setenv("DB_DRIVER", "sqlite")
 	t.Setenv("SQLITE_PATH", filepath.Join(tmpDir, "quizzer_test.db"))
 	t.Setenv("QUIZ_JSONS_DIR", filepath.Join(tmpDir, "quiz_jsons"))
+	t.Setenv("MEDIA_UPLOAD_DIR", filepath.Join(tmpDir, "uploads"))
 	t.Setenv("SECRET_KEY", "test-secret-key-for-quizzer-suite")
 	t.Setenv("ADMIN_KEY", "test-admin-key")
 	t.Setenv("SEND_OTP_FLAG", "no")
@@ -546,4 +549,368 @@ func TestFullQuizWebSocketE2E(t *testing.T) {
 	if int(s1Results[0]["exp_score"].(float64)) != 12 {
 		t.Fatalf("expected student result score 12, got %+v", s1Results[0])
 	}
+}
+
+func TestPauseResumeAndLockoutE2E(t *testing.T) {
+	srv := setupTestServer(t)
+	client := srv.Client()
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	teacherTok, _ := registerAndLogin(t, client, srv.URL, "pausehost@example.com", "pass1234", "teacher", "Host Pause", "")
+	sTok, _ := registerAndLogin(t, client, srv.URL, "pausestudent@example.com", "pass1234", "student", "Student Pause", "")
+
+	st, createBody, raw := doJSON(t, client, http.MethodPost, srv.URL+"/quiz", teacherTok, map[string]any{
+		"quiz_event_name": "Pause Test Quiz",
+		"quiz_json": map[string]any{
+			"duration": 60,
+			"questions": []any{
+				map[string]any{
+					"id": 1, "text": "2+2?", "type": "numeric", "points": 5, "correct_answer": 4,
+				},
+			},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create failed (%d): %s", st, string(raw))
+	}
+	channelCode := createBody["channel_code"].(string)
+	quizID := int(createBody["quiz_event"].(map[string]any)["ID"].(float64))
+
+	st, _, raw = doJSON(t, client, http.MethodPost, srv.URL+"/quiz/join", sTok, map[string]any{"channel_code": channelCode})
+	if st != http.StatusOK {
+		t.Fatalf("join failed (%d): %s", st, string(raw))
+	}
+
+	teacherWS := dialTestWS(t, wsBase, channelCode, teacherTok)
+	defer teacherWS.Close()
+	readMsgOfType(t, teacherWS, sockets.MsgTypeRoomJoined)
+
+	sWS := dialTestWS(t, wsBase, channelCode, sTok)
+	defer sWS.Close()
+	readMsgOfType(t, sWS, sockets.MsgTypeRoomJoined)
+
+	st, _, raw = doJSON(t, client, http.MethodPost, fmt.Sprintf("%s/quiz/%d/start", srv.URL, quizID), teacherTok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("start failed (%d): %s", st, string(raw))
+	}
+	readMsgOfType(t, sWS, sockets.MsgTypeQuizStarted)
+	readMsgOfType(t, teacherWS, sockets.MsgTypeQuizStarted)
+
+	// Pause quiz
+	st, pauseBody, raw := doJSON(t, client, http.MethodPost, fmt.Sprintf("%s/quiz/%d/pause", srv.URL, quizID), teacherTok, map[string]any{
+		"reason": "Clarifying question 1",
+	})
+	if st != http.StatusOK || pauseBody["status"] != "paused" {
+		t.Fatalf("pause failed (%d): %s", st, string(raw))
+	}
+	pEvt := readMsgOfType(t, sWS, sockets.MsgTypePauseQuiz)
+	if pEvt["payload"].(map[string]any)["reason"] != "Clarifying question 1" {
+		t.Fatalf("unexpected pause payload: %+v", pEvt)
+	}
+	readMsgOfType(t, teacherWS, sockets.MsgTypePauseQuiz)
+
+	// Student answer while paused must be rejected with QUIZ_PAUSED
+	if err := sWS.WriteJSON(map[string]any{"type": "answer", "payload": map[string]any{"question_id": 1, "answer": 99}}); err != nil {
+		t.Fatalf("write answer failed: %v", err)
+	}
+	errMsg := readMsgOfType(t, sWS, "error")
+	if errMsg["code"] != "QUIZ_PAUSED" {
+		t.Fatalf("expected QUIZ_PAUSED error, got %+v", errMsg)
+	}
+
+	// Resume quiz
+	st, resumeBody, raw := doJSON(t, client, http.MethodPost, fmt.Sprintf("%s/quiz/%d/resume", srv.URL, quizID), teacherTok, nil)
+	if st != http.StatusOK || resumeBody["status"] != "active" {
+		t.Fatalf("resume failed (%d): %s", st, string(raw))
+	}
+	readMsgOfType(t, sWS, sockets.MsgTypeResumeQuiz)
+	readMsgOfType(t, teacherWS, sockets.MsgTypeResumeQuiz)
+
+	// Now valid answer succeeds
+	if err := sWS.WriteJSON(map[string]any{"type": "answer", "payload": map[string]any{"question_id": 1, "answer": 4}}); err != nil {
+		t.Fatalf("write answer after resume failed: %v", err)
+	}
+	readMsgOfType(t, sWS, sockets.MsgTypeAnswerAck)
+
+	st, endBody, raw := doJSON(t, client, http.MethodPost, fmt.Sprintf("%s/quiz/%d/end", srv.URL, quizID), teacherTok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("end failed (%d): %s", st, string(raw))
+	}
+	lb := endBody["leaderboard"].([]any)
+	if int(lb[0].(map[string]any)["exp_score"].(float64)) != 5 {
+		t.Fatalf("expected score 5 from post-resume answer, got %+v", lb[0])
+	}
+}
+
+func TestPostQuizReviewSettingsAndSanitization(t *testing.T) {
+	srv := setupTestServer(t)
+	client := srv.Client()
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	teacherTok, _ := registerAndLogin(t, client, srv.URL, "revteach@example.com", "pass1234", "teacher", "Rev Teach", "")
+	sTok, _ := registerAndLogin(t, client, srv.URL, "revstud@example.com", "pass1234", "student", "Rev Stud", "")
+
+	st, createBody, raw := doJSON(t, client, http.MethodPost, srv.URL+"/quiz", teacherTok, map[string]any{
+		"quiz_event_name": "Review Gated Quiz",
+		"quiz_json": map[string]any{
+			"duration": 60,
+			"settings": map[string]any{
+				"allow_student_review": false,
+				"show_correct_answers": true,
+				"show_explanations":    true,
+				"show_leaderboard":     true,
+			},
+			"questions": []any{
+				map[string]any{
+					"id":               1,
+					"text":             "",
+					"content_html":     `<p>Compute <strong>5 + 5</strong></p><script>alert(1)</script>`,
+					"explanation_html": `<p>Sum is ten</p>`,
+					"type":             "numeric",
+					"points":           10,
+					"correct_answer":   10,
+				},
+			},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create failed (%d): %s", st, string(raw))
+	}
+	channelCode := createBody["channel_code"].(string)
+	quizID := int(createBody["quiz_event"].(map[string]any)["ID"].(float64))
+
+	st, _, _ = doJSON(t, client, http.MethodPost, srv.URL+"/quiz/join", sTok, map[string]any{"channel_code": channelCode})
+	if st != http.StatusOK {
+		t.Fatalf("join failed: %d", st)
+	}
+	sWS := dialTestWS(t, wsBase, channelCode, sTok)
+	defer sWS.Close()
+	readMsgOfType(t, sWS, sockets.MsgTypeRoomJoined)
+
+	st, _, _ = doJSON(t, client, http.MethodPost, fmt.Sprintf("%s/quiz/%d/start", srv.URL, quizID), teacherTok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("start failed: %d", st)
+	}
+	sStart := readMsgOfType(t, sWS, sockets.MsgTypeQuizStarted)
+	sStartBytes, _ := json.Marshal(sStart)
+	if strings.Contains(string(sStartBytes), "<script>") || strings.Contains(string(sStartBytes), `"explanation_html"`) || strings.Contains(string(sStartBytes), "Sum is ten") {
+		t.Fatalf("xss script or explanation leaked in start payload: %s", string(sStartBytes))
+	}
+
+	_ = sWS.WriteJSON(map[string]any{"type": "answer", "payload": map[string]any{"question_id": 1, "answer": 7}})
+	readMsgOfType(t, sWS, sockets.MsgTypeAnswerAck)
+
+	st, _, _ = doJSON(t, client, http.MethodPost, fmt.Sprintf("%s/quiz/%d/end", srv.URL, quizID), teacherTok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("end failed: %d", st)
+	}
+
+	// While allow_student_review=false, student GET /quiz/{id}/results hides my_review and detail hides correct_answer
+	st, studRes, _ := doJSON(t, client, http.MethodGet, fmt.Sprintf("%s/quiz/%d/results", srv.URL, quizID), sTok, nil)
+	if st != http.StatusOK || studRes["review_allowed"] != false || studRes["my_review"] != nil {
+		t.Fatalf("expected my_review hidden when disabled, got %+v", studRes)
+	}
+	st, studDetail, _ := doJSON(t, client, http.MethodGet, fmt.Sprintf("%s/quiz/%d", srv.URL, quizID), sTok, nil)
+	studDetailBytes, _ := json.Marshal(studDetail)
+	if st != http.StatusOK || strings.Contains(string(studDetailBytes), `"correct_answer"`) {
+		t.Fatalf("expected GET /quiz/{id} sanitized when review disabled: %s", string(studDetailBytes))
+	}
+
+	// Teacher enables review but hides correct_answer
+	st, _, raw = doJSON(t, client, http.MethodPatch, fmt.Sprintf("%s/quiz/%d/settings", srv.URL, quizID), teacherTok, map[string]any{
+		"allow_student_review": true,
+		"show_correct_answers": false,
+		"show_explanations":    false,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("patch settings failed (%d): %s", st, string(raw))
+	}
+	st, studRes2, _ := doJSON(t, client, http.MethodGet, fmt.Sprintf("%s/quiz/%d/results", srv.URL, quizID), sTok, nil)
+	if st != http.StatusOK || studRes2["review_allowed"] != true {
+		t.Fatalf("expected review allowed, got %+v", studRes2)
+	}
+	revList := studRes2["my_review"].([]any)
+	firstRev := revList[0].(map[string]any)
+	if firstRev["correct"] != false || firstRev["correct_answer"] != nil || firstRev["explanation_html"] != nil {
+		t.Fatalf("expected correctness visible without leaking correct_answer or explanation: %+v", firstRev)
+	}
+
+	// Teacher enables correct_answer + explanations
+	st, _, _ = doJSON(t, client, http.MethodPatch, fmt.Sprintf("%s/quiz/%d/settings", srv.URL, quizID), teacherTok, map[string]any{
+		"show_correct_answers": true,
+		"show_explanations":    true,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("patch settings 2 failed: %d", st)
+	}
+	st, studRes3, _ := doJSON(t, client, http.MethodGet, fmt.Sprintf("%s/quiz/%d/results", srv.URL, quizID), sTok, nil)
+	revList3 := studRes3["my_review"].([]any)
+	firstRev3 := revList3[0].(map[string]any)
+	if int(firstRev3["correct_answer"].(float64)) != 10 || firstRev3["explanation"] != "Sum is ten" {
+		t.Fatalf("expected correct_answer 10 and explanation, got %+v", firstRev3)
+	}
+}
+
+func TestAdminCoHostAndOverview(t *testing.T) {
+	srv := setupTestServer(t)
+	client := srv.Client()
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	adminTok, _ := registerAndLogin(t, client, srv.URL, "super@example.com", "pass1234", "admin", "Super Admin", "test-admin-key")
+	teacherTok, _ := registerAndLogin(t, client, srv.URL, "owner@example.com", "pass1234", "teacher", "Owner Teach", "")
+	sTok, _ := registerAndLogin(t, client, srv.URL, "learner@example.com", "pass1234", "student", "Learner One", "")
+
+	st, createBody, _ := doJSON(t, client, http.MethodPost, srv.URL+"/quiz", teacherTok, map[string]any{
+		"quiz_event_name": "Teacher Hosted Event",
+		"quiz_json": map[string]any{
+			"duration":  60,
+			"questions": []any{map[string]any{"id": 1, "text": "1+1?", "type": "numeric", "points": 5, "correct_answer": 2}},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create quiz failed: %d", st)
+	}
+	channelCode := createBody["channel_code"].(string)
+
+	teacherWS := dialTestWS(t, wsBase, channelCode, teacherTok)
+	defer teacherWS.Close()
+	readMsgOfType(t, teacherWS, sockets.MsgTypeRoomJoined)
+
+	// Admin connects to Teacher's room as co-host without disconnecting teacher
+	adminWS := dialTestWS(t, wsBase, channelCode, adminTok)
+	defer adminWS.Close()
+	adminJoin := readMsgOfType(t, adminWS, sockets.MsgTypeRoomJoined)
+	if adminJoin["is_host"] != true {
+		t.Fatalf("expected admin is_host=true, got %+v", adminJoin)
+	}
+
+	st, _, _ = doJSON(t, client, http.MethodPost, srv.URL+"/quiz/join", sTok, map[string]any{"channel_code": channelCode})
+	if st != http.StatusOK {
+		t.Fatalf("student join failed: %d", st)
+	}
+	sWS := dialTestWS(t, wsBase, channelCode, sTok)
+	defer sWS.Close()
+	readMsgOfType(t, sWS, sockets.MsgTypeRoomJoined)
+
+	// Consume initial students_update emitted on host connect, then expect 1 student after sWS joins
+	waitStudentCount := func(conn *websocket.Conn, want int) {
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			upd := readMsgOfType(t, conn, sockets.MsgTypeStudentsUpd)
+			if list, ok := upd["students"].([]any); ok && len(list) == want {
+				return
+			}
+		}
+		t.Fatalf("timed out waiting for %d students in students_update", want)
+	}
+	waitStudentCount(teacherWS, 1)
+	waitStudentCount(adminWS, 1)
+
+	// Admin overview + live rooms + audit logs
+	st, ov, raw := doJSON(t, client, http.MethodGet, srv.URL+"/admin/overview", adminTok, nil)
+	if st != http.StatusOK || int(ov["live"].(map[string]any)["rooms"].(float64)) != 1 {
+		t.Fatalf("unexpected /admin/overview (%d): %s", st, string(raw))
+	}
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/admin/rooms/live", nil)
+	req.Header.Set("Authorization", "Bearer "+adminTok)
+	liveResp, err := client.Do(req)
+	if err != nil || liveResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /admin/rooms/live failed: err=%v status=%v", err, liveResp)
+	}
+	defer liveResp.Body.Close()
+	var liveRooms []map[string]any
+	if err := json.NewDecoder(liveResp.Body).Decode(&liveRooms); err != nil || len(liveRooms) != 1 || int(liveRooms[0]["connected_hosts"].(float64)) != 2 {
+		t.Fatalf("expected 1 live room with 2 hosts, got %+v", liveRooms)
+	}
+}
+
+func uploadTestFile(t *testing.T, client *http.Client, url, token, filename string, content []byte) (int, map[string]any) {
+	t.Helper()
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	part, err := writer.CreateFormFile("file", filename)
+	if err != nil {
+		t.Fatalf("CreateFormFile: %v", err)
+	}
+	if _, err := part.Write(content); err != nil {
+		t.Fatalf("write part: %v", err)
+	}
+	_ = writer.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, url, &buf)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("upload failed: %v", err)
+	}
+	defer resp.Body.Close()
+	var parsed map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&parsed)
+	return resp.StatusCode, parsed
+}
+
+func TestMediaUploadServeAndSVGSafety(t *testing.T) {
+	srv := setupTestServer(t)
+	client := srv.Client()
+
+	teacherTok, _ := registerAndLogin(t, client, srv.URL, "mediaman@example.com", "pass1234", "teacher", "Media Teach", "")
+	sTok, _ := registerAndLogin(t, client, srv.URL, "mediastud@example.com", "pass1234", "student", "Media Stud", "")
+
+	// Minimal valid PNG header
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0x0d, 'I', 'H', 'D', 'R'}
+	st, pngAsset := uploadTestFile(t, client, srv.URL+"/media/upload", teacherTok, "diagram.png", pngBytes)
+	if st != http.StatusCreated || pngAsset["media_kind"] != "image" {
+		t.Fatalf("expected png upload 201, got %d %+v", st, pngAsset)
+	}
+
+	// Serve PNG checks nosniff
+	pngResp, err := client.Get(srv.URL + pngAsset["url"].(string))
+	if err != nil || pngResp.StatusCode != http.StatusOK || pngResp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("expected 200 PNG with nosniff, err=%v resp=%v", err, pngResp)
+	}
+	pngResp.Body.Close()
+
+	// SVG upload gets CSP sandbox header
+	svgBytes := []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>`)
+	st, svgAsset := uploadTestFile(t, client, srv.URL+"/media/upload", teacherTok, "chart.svg", svgBytes)
+	if st != http.StatusCreated || svgAsset["media_kind"] != "svg" {
+		t.Fatalf("expected svg upload 201, got %d %+v", st, svgAsset)
+	}
+	svgResp, err := client.Get(srv.URL + svgAsset["url"].(string))
+	if err != nil || svgResp.StatusCode != http.StatusOK || !strings.Contains(svgResp.Header.Get("Content-Security-Policy"), "sandbox") {
+		t.Fatalf("expected sandboxed CSP for svg, err=%v hdr=%q", err, svgResp.Header.Get("Content-Security-Policy"))
+	}
+	bodyBytes, _ := io.ReadAll(svgResp.Body)
+	svgResp.Body.Close()
+	if !strings.Contains(string(bodyBytes), "<circle") {
+		t.Fatalf("unexpected svg body: %s", string(bodyBytes))
+	}
+
+	// PDF upload works
+	st, pdfAsset := uploadTestFile(t, client, srv.URL+"/media/upload", teacherTok, "handout.pdf", []byte("%PDF-1.4\n%test"))
+	if st != http.StatusCreated || pdfAsset["media_kind"] != "pdf" {
+		t.Fatalf("expected pdf upload 201, got %d %+v", st, pdfAsset)
+	}
+
+	// Student blocked from uploading, unsupported file rejected for teacher
+	st, _ = uploadTestFile(t, client, srv.URL+"/media/upload", sTok, "cheat.png", pngBytes)
+	if st != http.StatusForbidden {
+		t.Fatalf("expected 403 for student media upload, got %d", st)
+	}
+	st, _ = uploadTestFile(t, client, srv.URL+"/media/upload", teacherTok, "payload.exe", []byte("MZ\x90\x00"))
+	if st != http.StatusBadRequest {
+		t.Fatalf("expected 400 for exe upload, got %d", st)
+	}
+
+	// Delete media works and subsequent GET returns 404
+	st, _, _ = doJSON(t, client, http.MethodDelete, srv.URL+"/media/"+pngAsset["uuid"].(string), teacherTok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("delete media failed: %d", st)
+	}
+	afterDel, _ := client.Get(srv.URL + pngAsset["url"].(string))
+	if afterDel.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 after delete, got %d", afterDel.StatusCode)
+	}
+	afterDel.Body.Close()
 }

@@ -30,6 +30,8 @@ const (
 	MsgTypeQuizProgress  = "progress"
 	MsgTypeEndQuiz       = "end_quiz_event"
 	MsgTypeQuizStarted   = "start_quiz_event"
+	MsgTypePauseQuiz     = "pause_quiz_event"
+	MsgTypeResumeQuiz    = "resume_quiz_event"
 	MsgTypeGetClients    = "get_clients"
 	MsgTypeRemoveClients = "remove_clients"
 	MsgTypeRemoveClient  = "remove_client"
@@ -47,6 +49,7 @@ func FinalizeAndBroadcastEnd(quizEvent models.QuizEvent, room *socManager.Room) 
 		if !room.Ended.CompareAndSwap(false, true) {
 			return utils.BuildLeaderboard(quizEvent.ID)
 		}
+		room.Paused.Store(false)
 		room.CancelAutoEndTimer()
 	}
 
@@ -156,8 +159,8 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isTeacher := (user.UserType == "teacher" || user.UserType == "admin") && user.ID == room.TeacherID
-	if !isTeacher {
+	isHost := user.UserType == "admin" || (user.UserType == "teacher" && user.ID == room.TeacherID)
+	if !isHost {
 		if room.IsKicked(user.ID) {
 			_ = conn.WriteJSON(map[string]string{"type": "error", "error": "you have been removed from this quiz room"})
 			_ = conn.Close()
@@ -174,54 +177,62 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
 		Conn:     conn,
 		UserID:   user.ID,
 		UserType: user.UserType,
+		IsHost:   isHost,
 	}
 
 	room.RegisterClient(client)
 	defer func() {
 		room.UnregisterClient(user.ID, client)
-		if !isTeacher && !room.Ended.Load() {
+		if !isHost && !room.Ended.Load() {
 			pushStudentsUpdate(room)
 		}
 	}()
 
 	welcomeMsg := "Congrats, you have joined the room! Please wait for the quiz event to start."
-	if isTeacher {
+	if isHost {
 		welcomeMsg = "Host connected. Share the channel code with students and start the quiz whenever ready."
 	}
+
+	startMs, endMs := room.GetTimeBounds()
+	paused, remainingMs, _, pauseReason := room.GetPauseState()
 
 	if err := client.WriteJSON(map[string]any{
 		"type":            MsgTypeRoomJoined,
 		"message":         welcomeMsg,
-		"is_teacher":      isTeacher,
+		"is_teacher":      isHost,
+		"is_host":         isHost,
 		"quiz_id":         quizEvent.ID,
 		"quiz_event_name": quizEvent.QuizEventName,
 		"channel_code":    channelCode,
 		"quiz_started":    room.StartQuiz.Load(),
+		"quiz_paused":     paused,
+		"remaining_ms":    remainingMs,
+		"pause_reason":    pauseReason,
+		"start_time":      startMs,
+		"end_time":        endMs,
 		"quiz_ended":      room.Ended.Load(),
 	}); err != nil {
 		return
 	}
 
-	if !isTeacher {
-		pushStudentsUpdate(room)
-	} else {
-		pushStudentsUpdate(room)
-	}
+	pushStudentsUpdate(room)
 
 	if room.StartQuiz.Load() && !room.Ended.Load() {
 		if quizJson, err := quizEvent.GetQuizJsonFileMap(); err == nil {
-			startMs, endMs := room.GetTimeBounds()
 			payloadQuiz := quizJson
-			if !isTeacher {
+			if !isHost {
 				payloadQuiz = utils.SanitizeQuizForStudent(quizJson)
 			}
 			_ = client.WriteJSON(map[string]any{
 				"type": MsgTypeQuizStarted,
 				"payload": map[string]any{
-					"quiz_id":    quizEvent.ID,
-					"start_time": startMs,
-					"end_time":   endMs,
-					"quiz_json":  payloadQuiz,
+					"quiz_id":      quizEvent.ID,
+					"start_time":   startMs,
+					"end_time":     endMs,
+					"paused":       paused,
+					"remaining_ms": remainingMs,
+					"pause_reason": pauseReason,
+					"quiz_json":    payloadQuiz,
 				},
 			})
 		}
@@ -240,12 +251,12 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
 
 		switch msg.Type {
 		case MsgTypeGetClients:
-			if isTeacher {
+			if isHost {
 				pushStudentsUpdate(room)
 			}
 
 		case MsgTypeRemoveClients:
-			if isTeacher {
+			if isHost {
 				var req struct {
 					ClientList []uint `json:"client_list"`
 				}
@@ -260,6 +271,9 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				if len(removed) > 0 {
+					utils.RecordAudit(user, "quiz.kick_student", "quiz_event", quizEvent.ID, map[string]any{
+						"removed": removed,
+					})
 					_ = client.WriteJSON(map[string]any{
 						"type":    "clients_removed",
 						"message": fmt.Sprintf("Removed %d participant(s)", len(removed)),
@@ -270,7 +284,15 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
 			}
 
 		case MsgTypeAnswer:
-			if !isTeacher && room.StartQuiz.Load() && !room.Ended.Load() {
+			if !isHost && room.StartQuiz.Load() && !room.Ended.Load() {
+				if room.Paused.Load() {
+					_ = client.WriteJSON(map[string]any{
+						"type":  "error",
+						"code":  "QUIZ_PAUSED",
+						"error": "Quiz is currently paused by the host",
+					})
+					continue
+				}
 				handleAnswerSubmission(room, client, msg.Payload)
 			}
 

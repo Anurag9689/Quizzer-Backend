@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
@@ -62,6 +63,53 @@ func CreateQuizEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	for idx, q := range questions {
+		qMap, ok := q.(map[string]any)
+		if !ok {
+			continue
+		}
+		if rawHTML, ok := qMap["content_html"].(string); ok && strings.TrimSpace(rawHTML) != "" {
+			cleanHTML := utils.SanitizeRichHTML(rawHTML)
+			qMap["content_html"] = cleanHTML
+			if txt, _ := qMap["text"].(string); strings.TrimSpace(txt) == "" {
+				plain := utils.StripHTMLToPlainText(cleanHTML)
+				if plain == "" {
+					plain = fmt.Sprintf("Question %d", idx+1)
+				}
+				qMap["text"] = plain
+			}
+		}
+		if expHTML, ok := qMap["explanation_html"].(string); ok && strings.TrimSpace(expHTML) != "" {
+			cleanExp := utils.SanitizeRichHTML(expHTML)
+			qMap["explanation_html"] = cleanExp
+			if expTxt, _ := qMap["explanation"].(string); strings.TrimSpace(expTxt) == "" {
+				qMap["explanation"] = utils.StripHTMLToPlainText(cleanExp)
+			}
+		}
+		if opts, ok := qMap["options"].([]any); ok {
+			for oIdx, opt := range opts {
+				optMap, ok := opt.(map[string]any)
+				if !ok {
+					continue
+				}
+				if optHTML, ok := optMap["html"].(string); ok && strings.TrimSpace(optHTML) != "" {
+					cleanOptHTML := utils.SanitizeRichHTML(optHTML)
+					optMap["html"] = cleanOptHTML
+					if optTxt, _ := optMap["option"].(string); strings.TrimSpace(optTxt) == "" {
+						optPlain := utils.StripHTMLToPlainText(cleanOptHTML)
+						if optPlain == "" {
+							optPlain = fmt.Sprintf("Option %d", oIdx+1)
+						}
+						optMap["option"] = optPlain
+					}
+				}
+			}
+		}
+	}
+
+	settings := utils.ExtractQuizSettings(reqBody.QuizJson)
+	reqBody.QuizJson["settings"] = utils.SettingsToMap(settings)
+
 	if st, ok := reqBody.QuizJson["status"].(string); !ok || strings.TrimSpace(st) == "" {
 		reqBody.QuizJson["status"] = "pending"
 	}
@@ -86,6 +134,9 @@ func CreateQuizEvent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	socManager.GetManager().CreateRoom(newQuizEvent.ID, channelCode, user.ID)
+	utils.RecordAudit(user, "quiz.create", "quiz_event", newQuizEvent.ID, map[string]any{
+		"channel_code": channelCode,
+	})
 
 	utils.WriteJSON(w, http.StatusCreated, map[string]any{
 		"channel_code":  channelCode,
@@ -185,17 +236,23 @@ func GetQuizDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if user.UserType != "admin" && quizEvent.UserID != user.ID && quizEvent.Status != "completed" {
+	settings := utils.ExtractQuizSettings(quizJson)
+	isPrivileged := user.UserType == "admin" || quizEvent.UserID == user.ID
+	if !isPrivileged && !(quizEvent.Status == "completed" && settings.AllowStudentReview && settings.ShowCorrectAnswers) {
 		quizJson = utils.SanitizeQuizForStudent(quizJson)
 	}
 
 	var roomActive bool
 	var quizStarted bool
+	var quizPaused bool
+	var remainingMs int64
+	var pauseReason string
 	var startMs, endMs int64
 	if quizEvent.ChannelCode != nil {
 		if room, exists := socManager.GetManager().GetRoom(*quizEvent.ChannelCode); exists && room != nil {
 			roomActive = true
 			quizStarted = room.StartQuiz.Load()
+			quizPaused, remainingMs, _, pauseReason = room.GetPauseState()
 			startMs, endMs = room.GetTimeBounds()
 		}
 	}
@@ -203,10 +260,83 @@ func GetQuizDetail(w http.ResponseWriter, r *http.Request) {
 	utils.WriteJSON(w, http.StatusOK, map[string]any{
 		"quiz_event":   quizEvent,
 		"quiz_json":    quizJson,
+		"settings":     settings,
 		"room_active":  roomActive,
 		"quiz_started": quizStarted,
+		"quiz_paused":  quizPaused,
+		"remaining_ms": remainingMs,
+		"pause_reason": pauseReason,
 		"start_time":   startMs,
 		"end_time":     endMs,
+	})
+}
+
+func UpdateQuizSettings(w http.ResponseWriter, r *http.Request) {
+	user, status, err := utils.AuthorizeUser(r)
+	if err != nil {
+		utils.WriteError(w, status, err.Error())
+		return
+	}
+
+	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	if err != nil || quizID <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
+		return
+	}
+
+	var quizEvent models.QuizEvent
+	if err := db.DB.First(&quizEvent, quizID).Error; err != nil {
+		utils.WriteError(w, http.StatusNotFound, "Quiz not found")
+		return
+	}
+
+	if user.UserType != "admin" && quizEvent.UserID != user.ID {
+		utils.WriteError(w, http.StatusForbidden, "Forbidden: only the host or admin can change quiz settings")
+		return
+	}
+
+	var req struct {
+		AllowStudentReview *bool `json:"allow_student_review"`
+		ShowCorrectAnswers *bool `json:"show_correct_answers"`
+		ShowExplanations   *bool `json:"show_explanations"`
+		ShowLeaderboard    *bool `json:"show_leaderboard"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+
+	quizJson, err := quizEvent.GetQuizJsonFileMap()
+	if err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to read quiz configuration")
+		return
+	}
+
+	settings := utils.ExtractQuizSettings(quizJson)
+	if req.AllowStudentReview != nil {
+		settings.AllowStudentReview = *req.AllowStudentReview
+	}
+	if req.ShowCorrectAnswers != nil {
+		settings.ShowCorrectAnswers = *req.ShowCorrectAnswers
+	}
+	if req.ShowExplanations != nil {
+		settings.ShowExplanations = *req.ShowExplanations
+	}
+	if req.ShowLeaderboard != nil {
+		settings.ShowLeaderboard = *req.ShowLeaderboard
+	}
+
+	quizJson["settings"] = utils.SettingsToMap(settings)
+	if _, err := quizEvent.SetQuizJsonFileMap(quizJson); err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to persist quiz settings")
+		return
+	}
+
+	utils.RecordAudit(user, "quiz.update_settings", "quiz_event", quizEvent.ID, utils.SettingsToMap(settings))
+
+	utils.WriteJSON(w, http.StatusOK, map[string]any{
+		"quiz_id":  quizEvent.ID,
+		"settings": settings,
 	})
 }
 
@@ -283,16 +413,123 @@ func GetQuizResults(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var totalPossiblePoints int
-	if quizJson, jsonErr := quizEvent.GetQuizJsonFileMap(); jsonErr == nil {
+	quizJson, jsonErr := quizEvent.GetQuizJsonFileMap()
+	settings := utils.DefaultQuizSettings()
+	questionMeta := make(map[int]map[string]any)
+	if jsonErr == nil {
+		settings = utils.ExtractQuizSettings(quizJson)
 		if qs, ok := quizJson["questions"].([]any); ok {
-			for _, q := range qs {
+			for idx, q := range qs {
 				if qm, ok := q.(map[string]any); ok {
 					if pts, ok := qm["points"].(float64); ok {
 						totalPossiblePoints += int(pts)
 					}
+					qID := idx + 1
+					if idVal, ok := qm["id"].(float64); ok && idVal > 0 {
+						qID = int(idVal)
+					}
+					questionMeta[qID] = qm
 				}
 			}
 		}
+	}
+
+	isPrivileged := user.UserType == "admin" || quizEvent.UserID == user.ID
+	allowReview := isPrivileged || settings.AllowStudentReview
+	showAnswers := isPrivileged || settings.ShowCorrectAnswers
+	showExplanations := isPrivileged || settings.ShowExplanations
+	showLeaderboard := isPrivileged || settings.ShowLeaderboard
+
+	targetStudentID := user.ID
+	if isPrivileged {
+		if rawSID := strings.TrimSpace(r.URL.Query().Get("student_id")); rawSID != "" {
+			if parsedSID, err := strconv.Atoi(rawSID); err == nil && parsedSID > 0 {
+				targetStudentID = uint(parsedSID)
+			}
+		}
+	}
+
+	var myReview []map[string]any
+	if allowReview {
+		for _, entry := range leaderboard {
+			if entry.UserID != targetStudentID {
+				continue
+			}
+			if breakdown, ok := entry.ExtraInfoJson["question_breakdown"].([]any); ok {
+				myReview = make([]map[string]any, 0, len(breakdown))
+				for _, rawItem := range breakdown {
+					item, ok := rawItem.(map[string]any)
+					if !ok {
+						continue
+					}
+					qIDFloat, _ := item["question_id"].(float64)
+					qID := int(qIDFloat)
+					qMeta := questionMeta[qID]
+
+					reviewRow := map[string]any{
+						"question_id":     qID,
+						"text":            item["text"],
+						"type":            item["type"],
+						"correct":         item["correct"],
+						"unanswered":      item["unanswered"],
+						"points_earned":   item["points_earned"],
+						"points_possible": item["points_possible"],
+						"student_answer":  item["student_answer"],
+						"time_taken_sec":  item["time_taken_sec"],
+					}
+					if qMeta != nil {
+						if htmlPrompt, ok := qMeta["content_html"].(string); ok && htmlPrompt != "" {
+							reviewRow["content_html"] = htmlPrompt
+						}
+						if opts, ok := qMeta["options"].([]any); ok {
+							sanitizedOpts := make([]map[string]any, 0, len(opts))
+							for _, rawOpt := range opts {
+								if optMap, ok := rawOpt.(map[string]any); ok {
+									copiedOpt := map[string]any{
+										"option": optMap["option"],
+									}
+									if optHTML, ok := optMap["html"].(string); ok && optHTML != "" {
+										copiedOpt["html"] = optHTML
+									}
+									if showAnswers {
+										copiedOpt["correct"] = optMap["correct"]
+									}
+									sanitizedOpts = append(sanitizedOpts, copiedOpt)
+								}
+							}
+							reviewRow["options"] = sanitizedOpts
+						}
+						if showExplanations {
+							if exp, ok := qMeta["explanation"].(string); ok && exp != "" {
+								reviewRow["explanation"] = exp
+							}
+							if expHTML, ok := qMeta["explanation_html"].(string); ok && expHTML != "" {
+								reviewRow["explanation_html"] = expHTML
+							}
+						}
+					}
+					if showAnswers {
+						reviewRow["correct_answer"] = item["correct_answer"]
+					}
+					myReview = append(myReview, reviewRow)
+				}
+			}
+			break
+		}
+	}
+
+	if !isPrivileged {
+		filtered := make([]utils.LeaderboardEntry, 0, len(leaderboard))
+		for _, entry := range leaderboard {
+			if entry.ExtraInfoJson != nil {
+				delete(entry.ExtraInfoJson, "answers")
+				delete(entry.ExtraInfoJson, "question_breakdown")
+			}
+			if showLeaderboard || entry.UserID == user.ID {
+				filtered = append(filtered, entry)
+			}
+		}
+		leaderboard = filtered
 	}
 
 	utils.WriteJSON(w, http.StatusOK, map[string]any{
@@ -303,5 +540,11 @@ func GetQuizResults(w http.ResponseWriter, r *http.Request) {
 		"highest_score":         highestScore,
 		"total_possible_points": totalPossiblePoints,
 		"question_stats":        questionStats,
+		"settings":              settings,
+		"review_allowed":        allowReview,
+		"show_correct_answers":  showAnswers,
+		"show_explanations":     showExplanations,
+		"show_leaderboard":      showLeaderboard,
+		"my_review":             myReview,
 	})
 }

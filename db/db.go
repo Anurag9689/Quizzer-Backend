@@ -94,6 +94,8 @@ func InitWithDSN(driver, dsn string) (*gorm.DB, error) {
 		&models.UserDetails{},
 		&models.QuizEvent{},
 		&models.EventResult{},
+		&models.MediaAsset{},
+		&models.AuditLog{},
 	); err != nil {
 		return nil, fmt.Errorf("automigration failed: %w", err)
 	}
