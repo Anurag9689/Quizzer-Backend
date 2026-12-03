@@ -265,6 +265,15 @@ func TestRBACEnforcement(t *testing.T) {
 	}
 	quizEvent := createBody["quiz_event"].(map[string]any)
 	quizID := int(quizEvent["ID"].(float64))
+	channelCode := quizEvent["channel_code"].(string)
+
+	// Host cannot join own quiz as a student
+	st, _, _ = doJSON(t, client, http.MethodPost, srv.URL+"/quiz/join", teacherAToken, map[string]any{
+		"channel_code": channelCode,
+	})
+	if st != http.StatusBadRequest {
+		t.Fatalf("expected 400 when host tries to join own quiz via /quiz/join, got %d", st)
+	}
 
 	// Teacher B cannot start or end Teacher A's quiz
 	st, _, _ = doJSON(t, client, http.MethodPost, fmt.Sprintf("%s/quiz/%d/start", srv.URL, quizID), teacherBToken, nil)

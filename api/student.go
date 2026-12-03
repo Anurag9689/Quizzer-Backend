@@ -52,13 +52,18 @@ func JoinQuizEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if user.ID == quizEvent.UserID {
+		utils.WriteError(w, http.StatusBadRequest, "You are the host of this quiz; open the Host Room instead of joining as a student")
+		return
+	}
+
 	if room.IsKicked(user.ID) {
 		utils.WriteError(w, http.StatusForbidden, "You were removed from this quiz event by the host")
 		return
 	}
 
 	quizStatus, _ := quizJson["status"].(string)
-	isRejoin := room.IsParticipant(user.ID) || user.ID == quizEvent.UserID
+	isRejoin := room.IsParticipant(user.ID)
 	if quizStatus == "completed" || room.Ended.Load() {
 		utils.WriteError(w, http.StatusForbidden, "Quiz has already ended")
 		return
