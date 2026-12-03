@@ -1,51 +1,104 @@
-# Online Quiz System Backend
+# Quizzer Backend
 
-This project implements the backend logic for a real-time online quiz system. It provides APIs for teachers and administrators to create quiz events and allows users to join these events. The backend manages quiz data, user authentication, and facilitates the initial connection for real-time quiz interactions using WebSockets.
+Go HTTP + WebSocket backend for **Quizzer**, a real-time online quiz platform with **Admin**, **Teacher**, and **Student** roles, OTP email workflows, live quiz hosting, auto-grading (MCQ, MSQ, Numeric), and leaderboards.
 
-## Features
+- **Companion Frontend:** `Quizzer-Frontend` (React + Vite)
 
-* **Create Quiz Event:** Authenticated teachers and administrators can create new quiz events by providing a name and a JSON payload defining the quiz structure. A unique channel code is generated for each event.
-* **Join Quiz Event:** Authenticated users can join a quiz event using its unique channel code. The system verifies the code and prepares the user for real-time interaction.
-* **User Authentication & Authorization:** Secure endpoints ensure that only authorized users can create quizzes, and all users need to be authenticated to join.
-* **JSON-based Quiz Definition:** Quizzes are defined using a flexible JSON format, allowing for diverse question types.
-* **WebSocket Integration:** The backend sets up the initial stage for WebSocket connections, enabling real-time communication during quizzes.
+## Key Features
 
-## Technology Stack
+- **Role-Based Auth & OTP Lifecycle:** Registration with 6-digit OTP verification (`/register`, `/verify-email`), JWT authentication (`/login`), forgot/change password with OTP (`/forgot-password`, `/change-password`), and self-service profile updates (`/user/profile`).
+- **Flexible Storage Backends:** Zero-setup pure-Go SQLite (`DB_DRIVER=sqlite` via `github.com/glebarez/sqlite`) for local development and tests, or MySQL (`DB_DRIVER=mysql` via `gorm.io/driver/mysql`) for production deployments.
+- **Teacher Quiz Lifecycle:** Create quiz events with JSON definitions (`MCQ`, `MSQ`, `Numeric` questions, configurable points and duration), generate room channel codes, start/end quizzes manually or via auto-expiration timer, monitor participants live, and fetch ranked analytics (`GET /quiz/{id}/results`).
+- **Student Participation & Scoring:** Join rooms via channel code (`POST /quiz/join` with answer-sanitized question payloads), submit answers over WebSockets in real time, receive immediate acknowledgments (`answer_ack`), and view historical attempts (`GET /student/results`).
+- **Real-Time WebSocket Rooms (`/ws`):** Gorilla WebSocket room manager (`socManager`) supporting live participant updates (`students_update`), per-question progress (`answer_update`), mid-quiz reconnect state recovery, teacher kick enforcement (`remove_clients` / `remove_client`), and synchronized leaderboard broadcasts (`end_quiz_event`).
+- **Admin CRUD APIs:** Protected admin-only management endpoints for `User`, `UserDetails`, `QuizEvent`, and `EventResult`, including `include_deleted=true` listing and soft-delete restoration (`deleted_at: null`).
 
-* **Language:** Go
-* **Libraries:**
-    * `net/http`: For handling HTTP requests and responses.
-    * `encoding/json`: For encoding and decoding JSON data.
-    * `strconv`: For converting data types.
-    * `time`: For generating unique channel codes.
-    * `OnlineQuizSystem/db`: For database interactions.
-    * `OnlineQuizSystem/utils`: For utility functions, including authorization and server URL retrieval.
-    * `OnlineQuizSystem/models`: For defining data structures.
-    * `OnlineQuizSystem/sockets`: For managing WebSocket connections and rooms.
+## Tech Stack
 
-## System Architecture
+- **Language:** Go `1.23+`
+- **Routing & Realtime:** `github.com/gorilla/mux`, `github.com/gorilla/websocket`
+- **ORM & Databases:** `gorm.io/gorm`, `gorm.io/datatypes`, `github.com/glebarez/sqlite`, `gorm.io/driver/mysql`
+- **Auth & Security:** `github.com/golang-jwt/jwt/v5`, `golang.org/x/crypto` (`bcrypt`), `crypto/rand` OTPs
 
-The backend exposes HTTP API endpoints for quiz creation and joining. It likely interacts with a database to persist quiz event data. WebSocket functionality is managed to handle real-time communication during active quizzes.
+## Project Structure
 
-## API Endpoints
+```text
+backend/
+├── .env.example        # Environment configuration template (SQLite or MySQL)
+├── .gitignore
+├── README.md
+├── go.mod / go.sum
+├── main.go             # Router, CORS middleware, /health, HTTP server entrypoint
+├── main_test.go        # Auth/OTP, RBAC, grading unit, and live WS end-to-end tests
+├── api/
+│   ├── api.go          # Auth, OTP, profile, and Admin CRUD handlers
+│   ├── quiz.go         # Quiz detail and leaderboard/question analytics handlers
+│   ├── student.go      # Room join and student result history handlers
+│   └── teacher.go      # Quiz creation, listing, start/end lifecycle handlers
+├── db/db.go            # GORM initialization (SQLite & MySQL) and AutoMigrate
+├── models/models.go    # User, UserDetails, QuizEvent, EventResult + quiz JSON I/O
+├── socManager/         # Thread-safe room/client registry, kick & timer management
+├── sockets/handler.go  # Authenticated WebSocket handler & end-of-quiz finalizer
+└── utils/util.go       # JWT helpers, response helpers, grading, and leaderboard builder
+```
 
-* **`POST /create_quiz`:** Creates a new quiz event. Requires authentication and authorization (admin or teacher). Accepts a JSON payload with `quiz_event_name` and `quiz_json`. Returns a JSON response containing the `channel_code` for the created quiz.
-* **`POST /join_quiz`:** Allows an authenticated user to join a quiz event. Accepts a JSON payload with the `channel_code`. Returns a JSON response with the status ("joined"), quiz details, and the `websocket_url` for connecting to the quiz.
+## Quick Start
 
-## Running the Backend
+1. **Configure environment variables:**
 
-*(Instructions on how to run the backend server would typically go here. This would involve steps like cloning the repository, setting up Go dependencies, configuring environment variables, and running the main application file.)*
+   ```bash
+   cp .env.example .env
+   ```
 
-## Future Enhancements
+   With the defaults in `.env.example` (`DB_DRIVER=sqlite`, `SEND_OTP_FLAG=no`), no external database or SMTP server is required for local development.
 
-* **Full WebSocket Implementation:** Implement the complete logic for real-time quiz interactions (question delivery, answer submission, scoring).
-* **Database Schema Definition:** Define the database schema explicitly (e.g., using GORM).
-* **Detailed Quiz Question Handling:** Implement specific logic for different question types.
-* **Quiz Scheduling and Management:** Add features for scheduling quizzes and managing their lifecycle.
-* **Result Storage and Analysis:** Implement functionality to store and analyze quiz results.
-* **Error Handling and Logging:** Enhance error handling and implement comprehensive logging.
-* **Unit and Integration Tests:** Add tests to ensure code quality and reliability.
+2. **Install dependencies and start the server:**
 
-## Author
+   ```bash
+   go mod download
+   go run .
+   ```
 
-*(Anurag Pandey)*
+   The API and WebSocket server listens on `:${PORT}` (default `:8080`). Verify with:
+
+   ```bash
+   curl http://localhost:8080/health
+   ```
+
+## Environment Variables (`.env.example`)
+
+| Variable | Default | Description |
+|---|---|---|
+| `DB_DRIVER` | `sqlite` | Database backend: `sqlite` or `mysql` |
+| `SQLITE_PATH` | `quizzer.db` | File path when `DB_DRIVER=sqlite` |
+| `DB_USER`, `DB_PASS`, `DB_HOST`, `DB_PORT`, `DB_NAME` | — | MySQL connection settings when `DB_DRIVER=mysql` |
+| `EMAIL_FROM`, `EMAIL_PASSWORD`, `EMAIL_HOST`, `EMAIL_PORT` | — | SMTP settings for OTP delivery |
+| `SEND_OTP_FLAG` | `no` | Set to `yes` to send OTP emails via SMTP; otherwise returns OTP in API JSON for local dev |
+| `SECRET_KEY` | — | HMAC signing secret for JWT authentication |
+| `ADMIN_KEY` | — | Secret key required to self-register as `admin` |
+| `QUIZ_JSONS_DIR` | `quiz_jsons` | Directory where quiz definition JSON files are stored |
+| `DOMAIN`, `PORT` | `0.0.0.0`, `8080` | Server bind host/port |
+| `CORS_ALLOWED_ORIGINS` | `*` | Comma-separated allowed origins (or `*`) |
+
+## HTTP API Overview
+
+| Group | Endpoints |
+|---|---|
+| **Health** | `GET /health` |
+| **Auth & Profile** | `POST /register`, `POST /verify-email`, `POST /login`, `POST /forgot-password`, `POST /change-password`, `GET /user/profile`, `PUT/PATCH /user/profile` |
+| **Teacher & Quiz** | `GET /teacher/quiz-events`, `POST /quiz`, `GET /quiz/{id}`, `POST /quiz/{id}/start`, `POST /quiz/{id}/end`, `GET /quiz/{id}/results` |
+| **Student** | `POST /quiz/join`, `GET /student/results` |
+| **Admin CRUD** | `POST/GET/PATCH/DELETE` under `/user/*`, `/user-detail/*`, `/quiz-event/*`, `/event-result/*` |
+
+## WebSocket Protocol (`/ws?channel_code=<code>&token=<jwt>`)
+
+- **Client -> Server:** `get_clients` (host), `remove_clients` (host kick list), `answer` (student per-question answer), `exit_event` (student leave)
+- **Server -> Client:** `room_joined`, `students_update`, `start_quiz_event` (sanitized questions + `start_time`/`end_time`), `answer_ack`, `answer_update` (to host), `remove_client`, `end_quiz_event` (final ranked leaderboard), `error`
+
+## Running Tests
+
+Run the full test suite (Auth/OTP, RBAC, scoring engine, and live WebSocket end-to-end lifecycle) with the Go race detector:
+
+```bash
+go test -race -v ./...
+```

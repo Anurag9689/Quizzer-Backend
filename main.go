@@ -2,73 +2,122 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"net/http"
-	"OnlineQuizSystem/db"
+	"os"
+	"strings"
+
 	"OnlineQuizSystem/api"
-	"OnlineQuizSystem/utils"
+	"OnlineQuizSystem/db"
 	"OnlineQuizSystem/sockets"
+	"OnlineQuizSystem/utils"
 
 	"github.com/gorilla/mux"
 )
 
+func corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		allowedOrigins := strings.TrimSpace(os.Getenv("CORS_ALLOWED_ORIGINS"))
+		if allowedOrigins == "" {
+			allowedOrigins = "*"
+		}
 
+		origin := r.Header.Get("Origin")
+		if allowedOrigins == "*" {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		} else if origin != "" {
+			for _, candidate := range strings.Split(allowedOrigins, ",") {
+				if strings.TrimSpace(candidate) == origin {
+					w.Header().Set("Access-Control-Allow-Origin", origin)
+					w.Header().Set("Vary", "Origin")
+					break
+				}
+			}
+		}
 
-func main() {
-	db.DB = db.Init()
-	fmt.Println("DB Initialized: ", db.DB, db.DB.Config)
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Max-Age", "86400")
+
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func NewRouter() http.Handler {
 	router := mux.NewRouter()
 
-	// Auth apis
+	router.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		utils.WriteJSON(w, http.StatusOK, map[string]string{
+			"status": "healthy",
+			"driver": db.ActiveDriver(),
+		})
+	}).Methods("GET")
+
+	// Auth APIs
 	router.HandleFunc("/register", api.RegisterHandler).Methods("POST")
 	router.HandleFunc("/verify-email", api.VerifyEmailHandler).Methods("POST")
 	router.HandleFunc("/login", api.LoginHandler).Methods("POST")
 	router.HandleFunc("/forgot-password", api.ForgotPasswordHandler).Methods("POST")
 	router.HandleFunc("/change-password", api.ChangePasswordHandler).Methods("POST")
 
-	// Current User profile
+	// Current user profile
 	router.HandleFunc("/user/profile", api.RetrieveCurrentUserProfileHandler).Methods("GET")
-	
-	// User model apis
+	router.HandleFunc("/user/profile", api.UpdateCurrentUserProfileHandler).Methods("PUT", "PATCH")
+
+	// Admin User model APIs
 	router.HandleFunc("/user/create", api.CreateUserHandler).Methods("POST")
 	router.HandleFunc("/user/list", api.RetrieveUserListHandler).Methods("GET")
 	router.HandleFunc("/user/detail", api.RetrieveUserDetailHandler).Methods("GET")
 	router.HandleFunc("/user/update", api.UpdateUserPatchHandler).Methods("PATCH")
 	router.HandleFunc("/user/delete", api.SoftDeleteUserHandler).Methods("DELETE")
 
-	// UserDetails model apis
+	// UserDetails model APIs
 	router.HandleFunc("/user-detail/create", api.CreateUserDetailsHandler).Methods("POST")
 	router.HandleFunc("/user-detail/list", api.RetrieveUserDetailsListHandler).Methods("GET")
 	router.HandleFunc("/user-detail/detail", api.RetrieveUserDetailsDetailHandler).Methods("GET")
 	router.HandleFunc("/user-detail/update", api.UpdateUserDetailsPatchHandler).Methods("PATCH")
 	router.HandleFunc("/user-detail/delete", api.SoftDeleteUserDetailsHandler).Methods("DELETE")
 
-
-	// QuizEvent model apis
+	// QuizEvent model APIs
 	router.HandleFunc("/quiz-event/create", api.CreateQuizEventHandler).Methods("POST")
 	router.HandleFunc("/quiz-event/list", api.RetrieveQuizEventListHandler).Methods("GET")
 	router.HandleFunc("/quiz-event/detail", api.RetrieveQuizEventDetailHandler).Methods("GET")
 	router.HandleFunc("/quiz-event/update", api.UpdateQuizEventPatchHandler).Methods("PATCH")
 	router.HandleFunc("/quiz-event/delete", api.SoftDeleteQuizEventHandler).Methods("DELETE")
 
-
-	// EventResult model apis
+	// EventResult model APIs
 	router.HandleFunc("/event-result/create", api.CreateEventResultHandler).Methods("POST")
 	router.HandleFunc("/event-result/list", api.RetrieveEventResultListHandler).Methods("GET")
 	router.HandleFunc("/event-result/detail", api.RetrieveEventResultDetailHandler).Methods("GET")
 	router.HandleFunc("/event-result/update", api.UpdateEventResultPatchHandler).Methods("PATCH")
 	router.HandleFunc("/event-result/delete", api.SoftDeleteEventResultHandler).Methods("DELETE")
 
-
-	// Teacher events api
+	// Teacher & Quiz lifecycle APIs
+	router.HandleFunc("/teacher/quiz-events", api.ListTeacherQuizEvents).Methods("GET")
 	router.HandleFunc("/quiz", api.CreateQuizEvent).Methods("POST")
-	router.HandleFunc("/quiz/{id}/start", api.StartQuiz).Methods("GET")
-	router.HandleFunc("/quiz/{id}/end", api.EndQuiz).Methods("GET")
-
-	// Student Join api
 	router.HandleFunc("/quiz/join", api.JoinQuizEvent).Methods("POST")
+	router.HandleFunc("/quiz/{id}", api.GetQuizDetail).Methods("GET")
+	router.HandleFunc("/quiz/{id}/start", api.StartQuiz).Methods("GET", "POST")
+	router.HandleFunc("/quiz/{id}/end", api.EndQuiz).Methods("GET", "POST")
+	router.HandleFunc("/quiz/{id}/results", api.GetQuizResults).Methods("GET")
 
+	// Student APIs
+	router.HandleFunc("/student/results", api.GetStudentResults).Methods("GET")
+
+	// Real-time WebSocket endpoint
 	router.HandleFunc("/ws", sockets.HandleWS)
 
-	println("Server running on http://localhost:8080")
-	http.ListenAndServe(utils.GetServerBaseUrl(), router)
+	return corsMiddleware(router)
+}
+
+func main() {
+	db.DB = db.Init()
+	addr := utils.GetServerBindAddr()
+	fmt.Printf("Quizzer-Backend server listening on %s (driver=%s)\n", addr, db.ActiveDriver())
+	log.Fatal(http.ListenAndServe(addr, NewRouter()))
 }

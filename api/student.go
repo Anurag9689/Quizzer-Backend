@@ -1,10 +1,10 @@
 package api
 
 import (
-	"log"
-	"strconv"
-	"net/http"
 	"encoding/json"
+	"log"
+	"net/http"
+	"strings"
 
 	"OnlineQuizSystem/db"
 	"OnlineQuizSystem/models"
@@ -13,9 +13,9 @@ import (
 )
 
 func JoinQuizEvent(w http.ResponseWriter, r *http.Request) {
-	user, _, err := utils.AuthorizeUser(r)
+	user, status, err := utils.AuthorizeUser(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		utils.WriteError(w, status, err.Error())
 		return
 	}
 
@@ -23,43 +23,81 @@ func JoinQuizEvent(w http.ResponseWriter, r *http.Request) {
 		ChannelCode string `json:"channel_code"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid request", http.StatusBadRequest)
+		utils.WriteError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+
+	channelCode := strings.TrimSpace(req.ChannelCode)
+	if channelCode == "" {
+		utils.WriteError(w, http.StatusBadRequest, "channel_code is required")
 		return
 	}
 
 	var quizEvent models.QuizEvent
-	if err := db.DB.Where("channel_code = ?", req.ChannelCode).First(&quizEvent).Error; err != nil {
-		http.Error(w, "Quiz event not found", http.StatusNotFound)
+	if err := db.DB.Where("channel_code = ?", channelCode).First(&quizEvent).Error; err != nil {
+		utils.WriteError(w, http.StatusNotFound, "Quiz event not found")
 		return
 	}
 
 	quizJson, err := quizEvent.GetQuizJsonFileMap()
 	if err != nil {
-		http.Error(w, "QuizEvent is currupted and Do not have extra details needed for joining, Please contact the developer " + err.Error(), http.StatusInternalServerError)
-		return 
-	}
-
-	if quizJson["status"] != "pending" {
-		http.Error(w, "Quiz is no longer joinable", http.StatusForbidden)
+		utils.WriteError(w, http.StatusInternalServerError, "Quiz event configuration is unreadable: "+err.Error())
 		return
 	}
 
 	manager := socManager.GetManager()
-	if room, exists := manager.GetRoom(req.ChannelCode); exists {
-		room.Participants[user.ID] = true // false = not ready yet
-	} else if !exists {
-		http.Error(w, "Room for quiz event do not exists, Please contact the teacher for creating a quizEvent again.", http.StatusNotFound)
-		return 
+	room, exists := manager.GetRoom(channelCode)
+	if !exists || room == nil {
+		utils.WriteError(w, http.StatusNotFound, "Room for this quiz event is not active")
+		return
 	}
 
-	response := map[string]any{
-		"status":      "joined",
-		"quiz_event":  quizEvent,
-		"websocket_url": "ws://"+utils.GetServerBaseUrl()+"/ws?channel_code=" + req.ChannelCode + "&user_id=" + strconv.Itoa(int(user.ID)),
-		"message" : "Please join the room and wait for quiz event to start.",
+	if room.IsKicked(user.ID) {
+		utils.WriteError(w, http.StatusForbidden, "You were removed from this quiz event by the host")
+		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
-	log.Printf("User %d joined quiz %d", user.ID, quizEvent.ID)
+	quizStatus, _ := quizJson["status"].(string)
+	isRejoin := room.IsParticipant(user.ID) || user.ID == quizEvent.UserID
+	if quizStatus == "completed" || room.Ended.Load() {
+		utils.WriteError(w, http.StatusForbidden, "Quiz has already ended")
+		return
+	}
+	if quizStatus != "pending" && !isRejoin {
+		utils.WriteError(w, http.StatusForbidden, "Quiz has already started and is no longer accepting new participants")
+		return
+	}
+
+	if !room.AddParticipant(user.ID) {
+		utils.WriteError(w, http.StatusForbidden, "Unable to join quiz room")
+		return
+	}
+
+	utils.WriteJSON(w, http.StatusOK, map[string]any{
+		"status":        "joined",
+		"quiz_event":    quizEvent,
+		"quiz_json":     utils.SanitizeQuizForStudent(quizJson),
+		"websocket_url": utils.BuildWebSocketURL(r, channelCode),
+		"message":       "Joined the room. Connect via WebSocket and wait for the host to start.",
+	})
+	log.Printf("User %d joined quiz %d (channel %s)", user.ID, quizEvent.ID, channelCode)
+}
+
+func GetStudentResults(w http.ResponseWriter, r *http.Request) {
+	user, status, err := utils.AuthorizeUser(r)
+	if err != nil {
+		utils.WriteError(w, status, err.Error())
+		return
+	}
+
+	var results []models.EventResult
+	if err := db.DB.Preload("QuizEvent").
+		Where("user_id = ?", user.ID).
+		Order("created_at DESC").
+		Find(&results).Error; err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to load student results")
+		return
+	}
+
+	utils.WriteJSON(w, http.StatusOK, results)
 }

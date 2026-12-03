@@ -1,16 +1,17 @@
 package utils
 
-
 import (
-	"os"
-	"log"
-	"fmt"
-	"sync"
+	"encoding/json"
 	"errors"
-	"strings"
+	"fmt"
+	"log"
+	"math"
 	"net/http"
 	"net/smtp"
-	"encoding/json"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
 
 	"OnlineQuizSystem/db"
 	"OnlineQuizSystem/models"
@@ -18,59 +19,74 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"gorm.io/datatypes"
+	"gorm.io/gorm"
 )
 
-
-
-func GetServerBaseUrl()(string){
-	return fmt.Sprintf("%s:%s", os.Getenv("DOMAIN"), os.Getenv("PORT"))
+func WriteJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(payload); err != nil {
+		log.Printf("Error writing JSON response: %v", err)
+	}
 }
 
+func WriteError(w http.ResponseWriter, status int, message string) {
+	WriteJSON(w, status, map[string]string{
+		"error":   message,
+		"message": message,
+	})
+}
+
+func GetServerBindAddr() string {
+	domain := strings.TrimSpace(os.Getenv("DOMAIN"))
+	port := strings.TrimSpace(os.Getenv("PORT"))
+	if port == "" {
+		port = "8080"
+	}
+	return fmt.Sprintf("%s:%s", domain, port)
+}
+
+func GetServerBaseUrl() string {
+	return GetServerBindAddr()
+}
+
+func BuildWebSocketURL(r *http.Request, channelCode string) string {
+	scheme := "ws"
+	if r != nil && (r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")) {
+		scheme = "wss"
+	}
+
+	host := ""
+	if r != nil {
+		host = strings.TrimSpace(r.Host)
+	}
+	if host == "" || strings.HasPrefix(host, "0.0.0.0") {
+		port := strings.TrimSpace(os.Getenv("PORT"))
+		if port == "" {
+			port = "8080"
+		}
+		domain := strings.TrimSpace(os.Getenv("DOMAIN"))
+		if domain == "" || domain == "0.0.0.0" {
+			domain = "localhost"
+		}
+		host = fmt.Sprintf("%s:%s", domain, port)
+	}
+
+	return fmt.Sprintf("%s://%s/ws?channel_code=%s", scheme, host, channelCode)
+}
 
 func GenerateOTPEmail(otp string) string {
-	message_html := fmt.Sprintf(`<!DOCTYPE html>
+	return fmt.Sprintf(`<!DOCTYPE html>
 <html>
 <head>
 	<title>Your OTP for Verification</title>
 	<style>
-		body {
-			font-family: Arial, sans-serif;
-			background-color: #f4f4f4;
-			margin: 0;
-			padding: 0;
-		}
-		.container {
-			max-width: 600px;
-			margin: 20px auto;
-			padding: 20px;
-			background-color: #ffffff;
-			border-radius: 10px;
-			box-shadow: 0px 0px 10px rgba(0, 0, 0, 0.1);
-		}
-		h1 {
-			color: #333333;
-			text-align: center;
-		}
-		p {
-			color: #666666;
-			line-height: 1.6;
-		}
-		.otp {
-			font-size: 24px;
-			font-weight: bold;
-			text-align: center;
-			color: #007bff;
-			margin: 20px 0;
-			padding: 10px;
-			background-color: #f0f8ff;
-			border-radius: 5px;
-		}
-		.note {
-			font-size: 14px;
-			color: #999999;
-			text-align: center;
-			margin-top: 20px;
-		}
+		body { font-family: Arial, sans-serif; background-color: #f4f4f4; margin: 0; padding: 0; }
+		.container { max-width: 600px; margin: 20px auto; padding: 20px; background-color: #ffffff; border-radius: 10px; box-shadow: 0px 0px 10px rgba(0, 0, 0, 0.1); }
+		h1 { color: #333333; text-align: center; }
+		p { color: #666666; line-height: 1.6; }
+		.otp { font-size: 24px; font-weight: bold; text-align: center; color: #007bff; margin: 20px 0; padding: 10px; background-color: #f0f8ff; border-radius: 5px; }
+		.note { font-size: 14px; color: #999999; text-align: center; margin-top: 20px; }
 	</style>
 </head>
 <body>
@@ -85,14 +101,7 @@ func GenerateOTPEmail(otp string) string {
 	</div>
 </body>
 </html>`, otp)
-	return message_html
 }
-
-
-
-
-
-
 
 func SendOtpEmail(toEmail string, otp string, subject string) error {
 	from := os.Getenv("EMAIL_FROM")
@@ -101,36 +110,28 @@ func SendOtpEmail(toEmail string, otp string, subject string) error {
 	port := os.Getenv("EMAIL_PORT")
 
 	auth := smtp.PlainAuth("", from, password, host)
-
 	htmlBody := GenerateOTPEmail(otp)
 
 	message := []byte("MIME-version: 1.0;\r\n" +
-	"Content-Type: text/html; charset=\"UTF-8\";\r\n" +
-	"Subject: " + subject + "\r\n" +
-	"To: " + toEmail + "\r\n\r\n" +
-	htmlBody + "\r\n")
+		"Content-Type: text/html; charset=\"UTF-8\";\r\n" +
+		"Subject: " + subject + "\r\n" +
+		"To: " + toEmail + "\r\n\r\n" +
+		htmlBody + "\r\n")
 
 	address := host + ":" + port
-	// smtp.SendMail()
-	err := smtp.SendMail(address, auth, from, []string {toEmail}, message)
-	return err
+	return smtp.SendMail(address, auth, from, []string{toEmail}, message)
 }
 
-
-
-
-
-
-
-
-func AuthorizeUser(r *http.Request) (*models.User, int, error) {
-	authHeader := r.Header.Get("Authorization")
-	if authHeader == "" || !strings.HasPrefix(authHeader, "Bearer ") {
-		return nil, http.StatusUnauthorized, errors.New("missing or invalid Authorization header")
+func AuthorizeToken(tokenStr string) (*models.User, int, error) {
+	tokenStr = strings.TrimSpace(tokenStr)
+	if tokenStr == "" {
+		return nil, http.StatusUnauthorized, errors.New("missing authentication token")
 	}
 
-	tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
 	secret := os.Getenv("SECRET_KEY")
+	if secret == "" {
+		return nil, http.StatusInternalServerError, errors.New("server SECRET_KEY is not configured")
+	}
 
 	token, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
@@ -162,65 +163,75 @@ func AuthorizeUser(r *http.Request) (*models.User, int, error) {
 	return &user, http.StatusOK, nil
 }
 
-
-
-
-
-
-
-
-
-
-
+func AuthorizeUser(r *http.Request) (*models.User, int, error) {
+	authHeader := r.Header.Get("Authorization")
+	if authHeader == "" || !strings.HasPrefix(authHeader, "Bearer ") {
+		return nil, http.StatusUnauthorized, errors.New("missing or invalid Authorization header")
+	}
+	tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
+	return AuthorizeToken(tokenStr)
+}
 
 func ReadFileToMap(filename string) (map[string]any, error) {
-	// Read file
 	fileData, err := os.ReadFile(filename)
 	if err != nil {
 		return nil, err
 	}
 
-	// Unmarshal JSON into map
 	var data map[string]any
-	err = json.Unmarshal(fileData, &data)
-	if err != nil {
+	if err := json.Unmarshal(fileData, &data); err != nil {
 		return nil, err
 	}
-
 	return data, nil
 }
 
-
-
-
 func WriteMapToFile(filename string, data map[string]any) error {
-	// Convert map to JSON
 	jsonData, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		return err
 	}
-
-	// Write to file
-	err = os.WriteFile(filename, jsonData, 0744)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return os.WriteFile(filename, jsonData, 0644)
 }
 
+func SanitizeQuizForStudent(quizData map[string]any) map[string]any {
+	if quizData == nil {
+		return nil
+	}
+	raw, err := json.Marshal(quizData)
+	if err != nil {
+		return map[string]any{}
+	}
+	var copyData map[string]any
+	if err := json.Unmarshal(raw, &copyData); err != nil {
+		return map[string]any{}
+	}
 
+	if questions, ok := copyData["questions"].([]any); ok {
+		for _, q := range questions {
+			qMap, ok := q.(map[string]any)
+			if !ok {
+				continue
+			}
+			delete(qMap, "correct_answer")
+			if opts, ok := qMap["options"].([]any); ok {
+				for _, opt := range opts {
+					if optMap, ok := opt.(map[string]any); ok {
+						delete(optMap, "correct")
+					}
+				}
+			}
+		}
+	}
 
+	return copyData
+}
 
-
-/*######################################################## SOCKET TYPE UTILS ################################################# */
-
-
+/* ######################################## SOCKET & SCORING UTILS ######################################## */
 
 type QuizAnswer struct {
-	QuestionID int    `json:"question_id"`
-	Answer     any    `json:"answer"`
-	Timestamp  int64  `json:"timestamp"`
+	QuestionID int   `json:"question_id"`
+	Answer     any   `json:"answer"`
+	Timestamp  int64 `json:"timestamp"`
 }
 
 type QuizSession struct {
@@ -228,195 +239,489 @@ type QuizSession struct {
 	Answers map[uint]map[int]QuizAnswer // userID -> questionID -> answer
 }
 
+type SessionStore struct {
+	mu       sync.Mutex
+	sessions map[uint]*QuizSession
+}
 
-func PrepareEndQuiz(quizEvent models.QuizEvent, user *models.User, activeSessions *map[uint]*QuizSession) (string) {
-	log.Println("Starting PrepareEndQuiz function .....")
-	// Finalize quiz (process answers)
-	FinalizeQuiz(uint(quizEvent.ID), activeSessions)
-	log.Println("Finalized results .....")
+func NewSessionStore() *SessionStore {
+	return &SessionStore{
+		sessions: make(map[uint]*QuizSession),
+	}
+}
 
-	// Update quiz status
+func (s *SessionStore) RecordAnswer(quizEventID uint, userID uint, ans QuizAnswer) int {
+	s.mu.Lock()
+	session, exists := s.sessions[quizEventID]
+	if !exists {
+		session = &QuizSession{
+			Answers: make(map[uint]map[int]QuizAnswer),
+		}
+		s.sessions[quizEventID] = session
+	}
+	s.mu.Unlock()
+
+	session.Lock()
+	defer session.Unlock()
+
+	if _, ok := session.Answers[userID]; !ok {
+		session.Answers[userID] = make(map[int]QuizAnswer)
+	}
+	session.Answers[userID][ans.QuestionID] = ans
+	return len(session.Answers[userID])
+}
+
+func (s *SessionStore) PopSession(quizEventID uint) map[uint]map[int]QuizAnswer {
+	s.mu.Lock()
+	session, exists := s.sessions[quizEventID]
+	if exists {
+		delete(s.sessions, quizEventID)
+	}
+	s.mu.Unlock()
+
+	if !exists || session == nil {
+		return map[uint]map[int]QuizAnswer{}
+	}
+
+	session.Lock()
+	defer session.Unlock()
+
+	copied := make(map[uint]map[int]QuizAnswer, len(session.Answers))
+	for uid, ansMap := range session.Answers {
+		inner := make(map[int]QuizAnswer, len(ansMap))
+		for qid, a := range ansMap {
+			inner[qid] = a
+		}
+		copied[uid] = inner
+	}
+	return copied
+}
+
+func (s *SessionStore) ClearAll() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessions = make(map[uint]*QuizSession)
+}
+
+type LeaderboardEntry struct {
+	Rank          int            `json:"rank"`
+	UserID        uint           `json:"user_id"`
+	Email         string         `json:"email"`
+	FullName      string         `json:"full_name"`
+	ExpScore      int            `json:"exp_score"`
+	ExtraInfoJson map[string]any `json:"extra_json_info,omitempty"`
+}
+
+func PrepareEndQuiz(quizEvent models.QuizEvent, store *SessionStore) ([]LeaderboardEntry, error) {
+	channelCode := ""
+	if quizEvent.ChannelCode != nil {
+		channelCode = *quizEvent.ChannelCode
+	}
+
+	leaderboard, err := FinalizeQuiz(quizEvent.ID, channelCode, store)
+	if err != nil {
+		return nil, err
+	}
+
+	var refreshed models.QuizEvent
+	if err := db.DB.First(&refreshed, quizEvent.ID).Error; err == nil {
+		quizEvent = refreshed
+	}
+
 	quizJson, err := quizEvent.GetQuizJsonFileMap()
 	if err != nil {
-		return "Internal Error: Not able to read this QuizEvent's Json file: "+err.Error()
+		return leaderboard, err
 	}
 
 	quizJson["status"] = "completed"
-	quizEvent.SetQuizJsonFileMap(quizJson)
-	db.DB.Save(&quizEvent)
-	log.Println("Ending PrepareEndQuiz function .....")
-	return "Prepared"
-}
-
-
-
-
-func FinalizeQuiz(quizEventID uint, activeSessions *map[uint]*QuizSession) {
-	log.Println("Starting FinalizeQuiz function .....")
-
-	log.Println("getting quizEvent answers from activeSessions .....")
-	session, exists := (*activeSessions)[quizEventID]
-	if !exists {
-		return
+	quizEvent.Status = "completed"
+	if _, err := quizEvent.SetQuizJsonFileMap(quizJson); err != nil {
+		return leaderboard, err
+	}
+	if err := db.DB.Save(&quizEvent).Error; err != nil {
+		return leaderboard, err
 	}
 
-	
-	
-	log.Println("getting a quizEvent instance from database .....")
+	return leaderboard, nil
+}
+
+func FinalizeQuiz(quizEventID uint, channelCode string, store *SessionStore) ([]LeaderboardEntry, error) {
 	var quizEvent models.QuizEvent
 	if err := db.DB.First(&quizEvent, quizEventID).Error; err != nil {
-		log.Printf("Error loading quiz event: %v", err)
-		return
+		return nil, fmt.Errorf("error loading quiz event: %w", err)
 	}
 
-	log.Println("Getting quizEvent json file map .....")
+	if channelCode == "" && quizEvent.ChannelCode != nil {
+		channelCode = *quizEvent.ChannelCode
+	}
+
 	quizData, err := quizEvent.GetQuizJsonFileMap()
 	if err != nil {
-		log.Printf("Error loading quiz data: %v", err)
-		return
+		return nil, fmt.Errorf("error loading quiz json: %w", err)
 	}
 
-	log.Println("Getting socket manager .....")
-	manager := socManager.GetManager()
-	room, _ := manager.GetRoom(*quizEvent.ChannelCode)
-	quizData["event_start_time"] = room.EventStartTime
-	quizData["event_end_time"] = room.EventEndTime
-
-	quizEvent.SetQuizJsonFileMap(quizData)
-	log.Println("quizEvent's quizData: ", quizData)
-
-	for userID, answers := range session.Answers {
-		log.Println("\tuserID : ", userID)
-		log.Println("\tanswers : ", answers)
-		score, analytics := calculateResults(answers, quizData)
-		analyticsByted, _ := json.Marshal(analytics)
-		analyticsJson := datatypes.JSON(analyticsByted)
-		log.Println("\tscore : ", score)
-		result := models.EventResult{
-			UserID:        userID,
-			QuizEventID:   quizEventID,
-			ExpScore:      score,
-			ExtraInfoJson: &analyticsJson,
+	var participantIDs []uint
+	if channelCode != "" {
+		if room, exists := socManager.GetManager().GetRoom(channelCode); exists && room != nil {
+			startMs, endMs := room.GetTimeBounds()
+			if startMs > 0 {
+				quizData["event_start_time"] = startMs
+			}
+			if endMs > 0 {
+				quizData["event_end_time"] = endMs
+			}
+			participantIDs = room.GetParticipantIDs()
 		}
-
-		if err := db.DB.Create(&result).Error; err != nil {
-			log.Printf("Error saving final result: %v", err)
-		}
-		log.Println("\tSeems like eventResult is created : ", result)
 	}
 
+	if _, err := quizEvent.SetQuizJsonFileMap(quizData); err != nil {
+		log.Printf("Warning: failed updating quiz time bounds in json: %v", err)
+	}
+	_ = db.DB.Save(&quizEvent).Error
 
-	delete(*activeSessions, quizEventID)
-	log.Println("Ending FinalizeQuiz function .....")
+	answersByUser := map[uint]map[int]QuizAnswer{}
+	if store != nil {
+		answersByUser = store.PopSession(quizEventID)
+	}
+
+	allStudentIDs := make(map[uint]bool)
+	for uid := range answersByUser {
+		if uid != quizEvent.UserID {
+			allStudentIDs[uid] = true
+		}
+	}
+	for _, uid := range participantIDs {
+		if uid != quizEvent.UserID {
+			allStudentIDs[uid] = true
+		}
+	}
+
+	for uid := range allStudentIDs {
+		ansMap := answersByUser[uid]
+		if ansMap == nil {
+			ansMap = map[int]QuizAnswer{}
+		}
+		score, analytics := CalculateResults(ansMap, quizData)
+		analyticsBytes, _ := json.Marshal(analytics)
+		analyticsJson := datatypes.JSON(analyticsBytes)
+
+		var existing models.EventResult
+		findErr := db.DB.Unscoped().Where("user_id = ? AND quiz_event_id = ?", uid, quizEventID).First(&existing).Error
+		if findErr == nil {
+			updates := map[string]any{
+				"exp_score":       score,
+				"extra_info_json": &analyticsJson,
+				"deleted_at":      nil,
+			}
+			if err := db.DB.Unscoped().Model(&existing).Updates(updates).Error; err != nil {
+				log.Printf("Error updating EventResult for user %d: %v", uid, err)
+			}
+		} else if errors.Is(findErr, gorm.ErrRecordNotFound) {
+			result := models.EventResult{
+				UserID:        uid,
+				QuizEventID:   quizEventID,
+				ExpScore:      score,
+				ExtraInfoJson: &analyticsJson,
+			}
+			if err := db.DB.Create(&result).Error; err != nil {
+				log.Printf("Error creating EventResult for user %d: %v", uid, err)
+			}
+		} else {
+			log.Printf("Error querying EventResult for user %d: %v", uid, findErr)
+		}
+	}
+
+	return BuildLeaderboard(quizEventID)
 }
 
-func calculateResults(answers map[int]QuizAnswer, quizData map[string]any) (int, map[string]any) {
-	log.Println("Starting calculateResults function .....")
+func BuildLeaderboard(quizEventID uint) ([]LeaderboardEntry, error) {
+	var results []models.EventResult
+	if err := db.DB.Preload("User").Preload("User.UserDetails").
+		Where("quiz_event_id = ?", quizEventID).
+		Order("exp_score DESC, updated_at ASC").
+		Find(&results).Error; err != nil {
+		return nil, err
+	}
+
+	leaderboard := make([]LeaderboardEntry, 0, len(results))
+	for idx, res := range results {
+		email := ""
+		fullName := ""
+		if res.User != nil {
+			email = res.User.Email
+			if res.User.UserDetails.FullName != "" {
+				fullName = res.User.UserDetails.FullName
+			} else {
+				fullName = res.User.Email
+			}
+		}
+
+		var extraMap map[string]any
+		if res.ExtraInfoJson != nil && len(*res.ExtraInfoJson) > 0 {
+			_ = json.Unmarshal(*res.ExtraInfoJson, &extraMap)
+		}
+
+		leaderboard = append(leaderboard, LeaderboardEntry{
+			Rank:          idx + 1,
+			UserID:        res.UserID,
+			Email:         email,
+			FullName:      fullName,
+			ExpScore:      res.ExpScore,
+			ExtraInfoJson: extraMap,
+		})
+	}
+	return leaderboard, nil
+}
+
+type QuestionBreakdownItem struct {
+	QuestionID     int    `json:"question_id"`
+	Text           string `json:"text"`
+	Type           string `json:"type"`
+	Correct        bool   `json:"correct"`
+	PointsEarned   int    `json:"points_earned"`
+	PointsPossible int    `json:"points_possible"`
+}
+
+func CalculateResults(answers map[int]QuizAnswer, quizData map[string]any) (int, map[string]any) {
 	type AnswerAnalytics struct {
-		Answers       map[int]QuizAnswer
-		CorrectCount  int
-		WrongCount    int
-		TimeStats     map[int]float64
+		Answers           map[int]QuizAnswer      `json:"answers"`
+		CorrectCount      int                     `json:"correct_count"`
+		WrongCount        int                     `json:"wrong_count"`
+		TotalQuestions    int                     `json:"total_questions"`
+		TimeStats         map[int]float64         `json:"time_stats"`
+		QuestionBreakdown []QuestionBreakdownItem `json:"question_breakdown"`
+	}
+
+	if answers == nil {
+		answers = map[int]QuizAnswer{}
+	}
+
+	analytics := &AnswerAnalytics{
+		Answers:           answers,
+		TimeStats:         make(map[int]float64),
+		QuestionBreakdown: make([]QuestionBreakdownItem, 0),
 	}
 
 	score := 0
-	analytics := &AnswerAnalytics{
-		Answers:         answers,
-		CorrectCount: 	 0,
-		WrongCount:      0,
-		TimeStats:       make(map[int]float64),
-	}
+	startMs, _ := toInt64(quizData["event_start_time"])
+	questions, _ := quizData["questions"].([]any)
+	analytics.TotalQuestions = len(questions)
 
-	var prevTimeStat float64 = 0.0
-
-	questions := quizData["questions"].([]any)
-	for qIDx, q := range questions {
-		question := q.(map[string]any)
-		qID := int(question["id"].(float64))
-		ans, exists := answers[qID]
-		if !exists || ans.Answer == nil {
-			analytics.WrongCount = analytics.WrongCount + 1
+	for idx, q := range questions {
+		qMap, ok := q.(map[string]any)
+		if !ok {
 			continue
 		}
 
-		switch strings.TrimSpace(strings.ToLower(question["type"].(string))) {
-		case "mcq":
-			options := question["options"].([]any)
-			for _, optionMap := range options {
-				opVal := strings.TrimSpace(strings.ToLower(optionMap.(map[string]any)["option"].(string)))
-				opCorrectness := optionMap.(map[string]any)["correct"].(bool)
-				if opCorrectness && opVal == analytics.Answers[qID].Answer.([]any)[0].(string) {
-					score += int(question["points"].(float64))
-					analytics.CorrectCount = analytics.CorrectCount + 1	
-				} else {
-					analytics.WrongCount = analytics.WrongCount + 1
+		qID, ok := toInt(qMap["id"])
+		if !ok {
+			qID = idx + 1
+		}
+		qText, _ := qMap["text"].(string)
+		qType := strings.TrimSpace(strings.ToLower(fmt.Sprint(qMap["type"])))
+		points, ok := toInt(qMap["points"])
+		if !ok || points < 0 {
+			points = 0
+		}
+
+		ans, exists := answers[qID]
+		isCorrect := false
+
+		if exists && ans.Answer != nil {
+			switch qType {
+			case "mcq":
+				correctOpts := extractCorrectOptionSet(qMap)
+				selected := extractStringChoices(ans.Answer)
+				if len(selected) > 0 && correctOpts[selected[0]] {
+					isCorrect = true
+				}
+			case "msq":
+				correctOpts := extractCorrectOptionSet(qMap)
+				selected := extractStringChoices(ans.Answer)
+				selectedSet := make(map[string]bool, len(selected))
+				for _, s := range selected {
+					selectedSet[s] = true
+				}
+				if len(correctOpts) > 0 && len(selectedSet) == len(correctOpts) {
+					allMatch := true
+					for s := range selectedSet {
+						if !correctOpts[s] {
+							allMatch = false
+							break
+						}
+					}
+					if allMatch {
+						isCorrect = true
+					}
+				}
+			case "numeric":
+				correctVal, cOK := toFloat64(qMap["correct_answer"])
+				studentVal, sOK := toFloat64(ans.Answer)
+				if cOK && sOK && math.Abs(studentVal-correctVal) <= 1e-6 {
+					isCorrect = true
 				}
 			}
-		case "msq":
-			options := question["options"].([]any)
-			tmpIdxCount := 0
-			ans, exists := answers[qID]
-			if !exists || ans.Answer == nil {
-				analytics.WrongCount = analytics.WrongCount + 1
-				continue
-			}
-			for _, optionMap := range options {
-				opVal := strings.TrimSpace(strings.ToLower(optionMap.(map[string]any)["option"].(string)))
-				opCorrectness := optionMap.(map[string]any)["correct"].(bool)
-				
-				if opCorrectness && tmpIdxCount < len(analytics.Answers[qID].Answer.([]any)) && opVal == answers[qID].Answer.([]any)[tmpIdxCount].(string) {
-					score += int(question["points"].(float64))
-					analytics.CorrectCount = analytics.CorrectCount + 1
-					tmpIdxCount++
-				} else if !opCorrectness && tmpIdxCount < len(answers[qID].Answer.([]any)) && opVal == answers[qID].Answer.([]any)[tmpIdxCount].(string) {
-					score -= int(question["points"].(float64))
-					analytics.WrongCount = analytics.WrongCount + 1
-					tmpIdxCount++
-				}
-			}
-		case "numeric":
-			ans, exists := answers[qID]
-			if !exists || ans.Answer == nil {
-				analytics.WrongCount = analytics.WrongCount + 1
-				continue
-			}
-			correctAns := question["correct_answer"]
-			if ans, exists := answers[qID]; exists {
-				if ans.Answer.(float64) == correctAns {
-					score += int(question["points"].(float64))
-					analytics.CorrectCount = analytics.CorrectCount + 1
-				} else {
-					analytics.WrongCount = analytics.WrongCount + 1
-				}
+
+			if startMs > 0 && ans.Timestamp >= startMs {
+				elapsed := float64(ans.Timestamp-startMs) / 1000.0
+				analytics.TimeStats[qID] = math.Round(elapsed*100) / 100
 			}
 		}
-		analytics.TimeStats[qIDx] = float64((answers[qID].Timestamp - quizData["event_start_time"].(int64)) / 1000.0) - prevTimeStat
-		prevTimeStat = analytics.TimeStats[qIDx]
-	}
-	log.Println("Ending calculateResults function .....")
-	mapified, err := StructToMap(analytics)
-	if err != nil {
-		fmt.Println("Error:", err)
-		return 0, nil
+
+		earned := 0
+		if isCorrect {
+			score += points
+			earned = points
+			analytics.CorrectCount++
+		} else {
+			analytics.WrongCount++
+		}
+
+		analytics.QuestionBreakdown = append(analytics.QuestionBreakdown, QuestionBreakdownItem{
+			QuestionID:     qID,
+			Text:           qText,
+			Type:           qType,
+			Correct:        isCorrect,
+			PointsEarned:   earned,
+			PointsPossible: points,
+		})
 	}
 
-	fmt.Println("Mapified:", mapified)
+	mapified, err := StructToMap(analytics)
+	if err != nil {
+		return score, map[string]any{}
+	}
 	return score, mapified
 }
 
+func extractCorrectOptionSet(qMap map[string]any) map[string]bool {
+	set := make(map[string]bool)
+	opts, ok := qMap["options"].([]any)
+	if !ok {
+		return set
+	}
+	for _, opt := range opts {
+		optMap, ok := opt.(map[string]any)
+		if !ok {
+			continue
+		}
+		if toBool(optMap["correct"]) {
+			if txt, ok := optMap["option"].(string); ok {
+				norm := strings.TrimSpace(strings.ToLower(txt))
+				if norm != "" {
+					set[norm] = true
+				}
+			}
+		}
+	}
+	return set
+}
 
+func extractStringChoices(val any) []string {
+	out := make([]string, 0)
+	switch v := val.(type) {
+	case string:
+		norm := strings.TrimSpace(strings.ToLower(v))
+		if norm != "" {
+			out = append(out, norm)
+		}
+	case []string:
+		for _, item := range v {
+			norm := strings.TrimSpace(strings.ToLower(item))
+			if norm != "" {
+				out = append(out, norm)
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				norm := strings.TrimSpace(strings.ToLower(s))
+				if norm != "" {
+					out = append(out, norm)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func toBool(val any) bool {
+	b, ok := val.(bool)
+	return ok && b
+}
+
+func toInt(val any) (int, bool) {
+	switch v := val.(type) {
+	case int:
+		return v, true
+	case int64:
+		return int(v), true
+	case float64:
+		return int(v), true
+	case json.Number:
+		n, err := v.Int64()
+		return int(n), err == nil
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func toInt64(val any) (int64, bool) {
+	switch v := val.(type) {
+	case int64:
+		return v, true
+	case int:
+		return int64(v), true
+	case float64:
+		return int64(v), true
+	case json.Number:
+		n, err := v.Int64()
+		return n, err == nil
+	case string:
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func toFloat64(val any) (float64, bool) {
+	switch v := val.(type) {
+	case float64:
+		return v, true
+	case float32:
+		return float64(v), true
+	case int:
+		return float64(v), true
+	case int64:
+		return float64(v), true
+	case json.Number:
+		f, err := v.Float64()
+		return f, err == nil
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return 0, false
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		return f, err == nil
+	default:
+		return 0, false
+	}
+}
 
 func StructToMap(data any) (map[string]any, error) {
-    var result map[string]any
-    
-    jsonData, err := json.Marshal(data)
-    if err != nil {
-        return nil, err
-    }
+	jsonData, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
 
-    if err := json.Unmarshal(jsonData, &result); err != nil {
-        return nil, err
-    }
-
-    return result, nil
+	var result map[string]any
+	if err := json.Unmarshal(jsonData, &result); err != nil {
+		return nil, err
+	}
+	return result, nil
 }

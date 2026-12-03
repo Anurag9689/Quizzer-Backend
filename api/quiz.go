@@ -2,115 +2,169 @@ package api
 
 import (
 	"log"
-	"time"
-	"strconv"
 	"net/http"
-	"encoding/json"
+	"strconv"
+	"time"
 
 	"OnlineQuizSystem/db"
-	"OnlineQuizSystem/utils"
 	"OnlineQuizSystem/models"
-	"OnlineQuizSystem/sockets"
 	"OnlineQuizSystem/socManager"
+	"OnlineQuizSystem/sockets"
+	"OnlineQuizSystem/utils"
 
 	"github.com/gorilla/mux"
 )
 
 func StartQuiz(w http.ResponseWriter, r *http.Request) {
-	user, _, err := utils.AuthorizeUser(r)
+	user, status, err := utils.AuthorizeUser(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		utils.WriteError(w, status, err.Error())
 		return
 	}
 
-	vars := mux.Vars(r)
-	log.Println("vars: ", vars)
-	quizID, _ := strconv.Atoi(vars["id"])
-	log.Printf("quizID: %d", quizID)
+	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	if err != nil || quizID <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
+		return
+	}
 
 	var quizEvent models.QuizEvent
 	if err := db.DB.First(&quizEvent, "id = ?", quizID).Error; err != nil {
-		http.Error(w, "Quiz not found", http.StatusNotFound)
+		utils.WriteError(w, http.StatusNotFound, "Quiz not found")
 		return
 	}
-	log.Printf("quizEvent.UserID: %d and user.ID: %d\n", quizEvent.UserID, user.ID)
-	if quizEvent.UserID != user.ID {
-		http.Error(w, "Unauthorized, You did not created this event.", http.StatusUnauthorized)
+	if quizEvent.UserID != user.ID && user.UserType != "admin" {
+		utils.WriteError(w, http.StatusForbidden, "Forbidden: you did not create this event")
 		return
 	}
 
 	quizJson, err := quizEvent.GetQuizJsonFileMap()
 	if err != nil {
-		http.Error(w, "Internal Error, Not able to read this QuizEvent's Json file: "+err.Error(), http.StatusInternalServerError)
-		return 
+		utils.WriteError(w, http.StatusInternalServerError, "Unable to read quiz JSON file: "+err.Error())
+		return
 	}
+
+	if quizEvent.Status == "completed" || quizJson["status"] == "completed" {
+		utils.WriteError(w, http.StatusBadRequest, "Quiz has already completed")
+		return
+	}
+
+	channelCode := ""
+	if quizEvent.ChannelCode != nil {
+		channelCode = *quizEvent.ChannelCode
+	}
+	room, exists := socManager.GetManager().GetRoom(channelCode)
+	if !exists || room == nil {
+		utils.WriteError(w, http.StatusNotFound, "Active room not found for this quiz event")
+		return
+	}
+
+	quizDurationFloat, ok := quizJson["duration"].(float64)
+	if !ok || quizDurationFloat <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Duration must be a positive number")
+		return
+	}
+
+	if !room.StartQuiz.CompareAndSwap(false, true) {
+		utils.WriteError(w, http.StatusBadRequest, "Quiz has already started")
+		return
+	}
+
+	quizDurationSecs := int64(quizDurationFloat)
+	startMs := time.Now().UnixMilli()
+	endMs := startMs + quizDurationSecs*1000
 
 	quizJson["status"] = "active"
-	quizEvent.SetQuizJsonFileMap(quizJson)
-
+	quizJson["event_start_time"] = startMs
+	quizJson["event_end_time"] = endMs
+	quizEvent.Status = "active"
+	if _, err := quizEvent.SetQuizJsonFileMap(quizJson); err != nil {
+		room.StartQuiz.Store(false)
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to persist active quiz state")
+		return
+	}
 	if err := db.DB.Save(&quizEvent).Error; err != nil {
-		http.Error(w, "Failed to start quiz", http.StatusInternalServerError)
+		room.StartQuiz.Store(false)
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to start quiz")
 		return
 	}
 
-	manager := socManager.GetManager()
-	if room, exists := manager.GetRoom(*quizEvent.ChannelCode); exists {
-		if quizJson == nil {
-			log.Printf("Error reading quiz data: %v", err)
-			http.Error(w, "Failed to load quiz data", http.StatusInternalServerError)
-			return
-		}
+	room.SetTimeBounds(startMs, endMs)
 
-		quizDurationFloat, ok := quizJson["duration"].(float64)
-		if !ok {
-			http.Error(w, "Duration must be a number", http.StatusBadRequest)
-			return
-		}
-		quizDurationSecs := int64(quizDurationFloat) + 1
+	sanitizedQuiz := utils.SanitizeQuizForStudent(quizJson)
+	room.BroadcastToStudents(map[string]any{
+		"type": sockets.MsgTypeQuizStarted,
+		"payload": map[string]any{
+			"quiz_id":    quizEvent.ID,
+			"start_time": startMs,
+			"end_time":   endMs,
+			"quiz_json":  sanitizedQuiz,
+		},
+	})
+	room.SendToTeacher(map[string]any{
+		"type": sockets.MsgTypeQuizStarted,
+		"payload": map[string]any{
+			"quiz_id":    quizEvent.ID,
+			"start_time": startMs,
+			"end_time":   endMs,
+			"quiz_json":  quizJson,
+		},
+	})
 
-		room.Broadcast <- map[string]any{
-			"type":       "start_quiz_event",
-			"payload" : map[string]any {
-				"quiz_id":    quizEvent.ID,
-				"start_time": time.Now().UnixMilli(),
-				"end_time" : time.Now().UnixMilli() + quizDurationSecs*1000,
-				"quiz_json":  quizJson,
-			},
+	eventCopy := quizEvent
+	room.SetAutoEndTimer(time.Duration(quizDurationSecs)*time.Second, func() {
+		log.Printf("Auto-ending quiz %d after %ds timer", eventCopy.ID, quizDurationSecs)
+		if _, endErr := sockets.FinalizeAndBroadcastEnd(eventCopy, room); endErr != nil {
+			log.Printf("Auto-end quiz %d failed: %v", eventCopy.ID, endErr)
 		}
-		log.Printf("Broadcast quiz start to room %s", *quizEvent.ChannelCode)
-	}
+	})
 
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]string{"status": "quiz started"})
+	log.Printf("Started quiz %d (room %s, duration %ds)", quizEvent.ID, channelCode, quizDurationSecs)
+	utils.WriteJSON(w, http.StatusOK, map[string]any{
+		"status":     "quiz started",
+		"quiz_id":    quizEvent.ID,
+		"start_time": startMs,
+		"end_time":   endMs,
+	})
 }
 
-
 func EndQuiz(w http.ResponseWriter, r *http.Request) {
-	user, _, err := utils.AuthorizeUser(r)
+	user, status, err := utils.AuthorizeUser(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		utils.WriteError(w, status, err.Error())
 		return
 	}
 
-	vars := mux.Vars(r)
-	log.Println("vars: ", vars)
-	quizID, _ := strconv.Atoi(vars["id"])
+	quizID, err := strconv.Atoi(mux.Vars(r)["id"])
+	if err != nil || quizID <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid quiz ID")
+		return
+	}
+
 	var quiz models.QuizEvent
-	if err := db.DB.First(&quiz, "id = ?", quizID).Error; err != nil || quiz.UserID != user.ID {
-		http.Error(w, "Unauthorized user: " + err.Error(), http.StatusInternalServerError)
-		return 
+	if err := db.DB.First(&quiz, "id = ?", quizID).Error; err != nil {
+		utils.WriteError(w, http.StatusNotFound, "Quiz not found")
+		return
+	}
+	if quiz.UserID != user.ID && user.UserType != "admin" {
+		utils.WriteError(w, http.StatusForbidden, "Forbidden: you did not create this quiz")
+		return
 	}
 
-	errStr := utils.PrepareEndQuiz(quiz, user, sockets.GetActiveSessions())
-	if errStr != "Prepared" {
-		http.Error(w, errStr, http.StatusInternalServerError)
-		return 
-	}
-	// Notify teacher
-	if room, exists := socManager.GetManager().GetRoom(*quiz.ChannelCode); exists {
-		room.BroadcastToTeacher( map[string]any{ "type": "end_quiz_event", "payload" : map[string]bool{"results" : true} }, )
+	var room *socManager.Room
+	if quiz.ChannelCode != nil {
+		room, _ = socManager.GetManager().GetRoom(*quiz.ChannelCode)
 	}
 
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]string{"status": "quiz finalized"})
+	leaderboard, err := sockets.FinalizeAndBroadcastEnd(quiz, room)
+	if err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to finalize quiz: "+err.Error())
+		return
+	}
+
+	utils.WriteJSON(w, http.StatusOK, map[string]any{
+		"status":      "quiz finalized",
+		"quiz_id":     quiz.ID,
+		"leaderboard": leaderboard,
+	})
 }

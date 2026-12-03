@@ -1,30 +1,39 @@
 package api
 
 import (
-	"os"
-	// "io"
-	"log"
+	"crypto/rand"
+	"encoding/json"
 	"fmt"
-	"time"
+	"log"
+	"math/big"
+	"net/http"
+	"os"
 	"strconv"
 	"strings"
-	"net/http"
-	"encoding/json"
+	"sync"
+	"time"
 
 	"OnlineQuizSystem/db"
-	"OnlineQuizSystem/utils"
 	"OnlineQuizSystem/models"
+	"OnlineQuizSystem/utils"
 
-	"golang.org/x/crypto/bcrypt"
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/crypto/bcrypt"
+	"gorm.io/datatypes"
 )
 
 type RegisterRequest struct {
 	Email    string `json:"email"`
 	Password string `json:"password"`
-	Role     string `json:"role"` // admin, teacher, student  
+	Role     string `json:"role"` // admin, teacher, student
+	FullName string `json:"full_name"`
 	Otp      string `json:"otp"`
 	AdminKey string `json:"admin_key"`
+}
+
+type registerEntry struct {
+	Req       RegisterRequest
+	ExpiresAt time.Time
 }
 
 type VerifyEmailRequest struct {
@@ -37,1229 +46,1056 @@ type LoginRequest struct {
 	Password string `json:"password"`
 }
 
-type ForgotPassword struct {
+type ForgotPasswordRequest struct {
 	Email string `json:"email"`
 }
 
-type ChangePassword struct {
-	Email 		string `json:"email"`
-	Password 	string `json:"password"`
-	Otp 		string `json:"otp"`
+type ChangePasswordRequest struct {
+	Email    string `json:"email"`
+	Password string `json:"password"`
+	Otp      string `json:"otp"`
 }
 
+type passwordResetEntry struct {
+	Email     string
+	Otp       string
+	ExpiresAt time.Time
+}
 
+var (
+	otpMu                  sync.Mutex
+	newRegisterStore       = make(map[string]registerEntry)
+	passwordForgottenStore = make(map[string]passwordResetEntry)
+)
 
+func generateSecureOTP() (string, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(1000000))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%06d", n.Int64()), nil
+}
 
+func signJWT(user models.User) (string, error) {
+	secret := os.Getenv("SECRET_KEY")
+	if secret == "" {
+		return "", fmt.Errorf("server SECRET_KEY is not configured")
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"id":   user.ID,
+		"role": user.UserType,
+		"exp":  time.Now().Add(24 * time.Hour).Unix(),
+	})
+	return token.SignedString([]byte(secret))
+}
 
-var newRegisterStore = make(map[string]RegisterRequest)
-
-
-var passwordForgottenStore = make(map[string]ChangePassword)
-
-
-
-
-
-
-
-
-
+func requireAdmin(w http.ResponseWriter, r *http.Request) (*models.User, bool) {
+	user, status, err := utils.AuthorizeUser(r)
+	if err != nil {
+		utils.WriteError(w, status, err.Error())
+		return nil, false
+	}
+	if user.UserType != "admin" {
+		utils.WriteError(w, http.StatusForbidden, "Forbidden: admin privileges required")
+		return nil, false
+	}
+	return user, true
+}
 
 func RegisterHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nRegisterHandler handling request: ", r)
 	var req RegisterRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid input", http.StatusBadRequest)
+		utils.WriteError(w, http.StatusBadRequest, "Invalid input JSON")
 		return
 	}
 
+	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
 	req.Role = strings.TrimSpace(strings.ToLower(req.Role))
+	req.FullName = strings.TrimSpace(req.FullName)
 
-	if ( req.Role != "admin") && (req.Role != "teacher") && (req.Role != "student") {
-		s := `Role of type '%s' is not valid. Only one of the three roles (admin, teacher & student) can be assigned to a user.`
-		http.Error(w, fmt.Sprintf(s, req.Role), http.StatusPreconditionFailed)
-		return 
-	}
-
-	if ( req.Role == "admin" && req.AdminKey != os.Getenv("ADMIN_KEY")){
-		http.Error(w, "To become an Admin user, Contact the developer - Anurag", http.StatusForbidden)
+	if req.Email == "" || !strings.Contains(req.Email, "@") {
+		utils.WriteError(w, http.StatusBadRequest, "Valid email is required")
 		return
 	}
-
-	otp := fmt.Sprintf("%06d", time.Now().UnixNano()%1000000)
-
-	newRegisterStore[req.Email] = req
-
-	log.Printf("Sending OTP to %s: %s\n", req.Email, otp)
-	
-	if strings.ToLower(strings.TrimSpace(os.Getenv("SEND_OTP_FLAG"))) == "yes" {
-		err := utils.SendOtpEmail(req.Email, otp, "Your OTP for Email Verification from Online Quiz System")
-		if err != nil {
-			log.Println("Failed to send OTP on email:", err)
-			http.Error(w, "Unable to send OTP", http.StatusForbidden)
+	if len(req.Password) < 6 {
+		utils.WriteError(w, http.StatusBadRequest, "Password must be at least 6 characters")
+		return
+	}
+	if req.Role != "admin" && req.Role != "teacher" && req.Role != "student" {
+		utils.WriteError(w, http.StatusPreconditionFailed,
+			fmt.Sprintf("Role '%s' is not valid. Must be admin, teacher, or student.", req.Role))
+		return
+	}
+	if req.Role == "admin" {
+		adminKey := strings.TrimSpace(os.Getenv("ADMIN_KEY"))
+		if adminKey == "" || req.AdminKey != adminKey {
+			utils.WriteError(w, http.StatusForbidden, "Invalid admin registration key")
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]string{"message": "Verification OTP sent to email"})
-	} else {
-		json.NewEncoder(w).Encode(map[string]string{"message": "Verification OTP sent to email", "otp" : otp})
 	}
+
+	var existing models.User
+	if err := db.DB.Unscoped().Where("email = ?", req.Email).First(&existing).Error; err == nil {
+		utils.WriteError(w, http.StatusConflict, "User with this email already exists")
+		return
+	}
+
+	otp, err := generateSecureOTP()
+	if err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to generate verification OTP")
+		return
+	}
+	req.Otp = otp
+
+	otpMu.Lock()
+	newRegisterStore[req.Email] = registerEntry{
+		Req:       req,
+		ExpiresAt: time.Now().Add(10 * time.Minute),
+	}
+	otpMu.Unlock()
+
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("SEND_OTP_FLAG")), "yes") {
+		if err := utils.SendOtpEmail(req.Email, otp, "Your OTP for Email Verification from Online Quiz System"); err != nil {
+			log.Println("Failed to send OTP email:", err)
+			utils.WriteError(w, http.StatusBadGateway, "Unable to send OTP email")
+			return
+		}
+		utils.WriteJSON(w, http.StatusOK, map[string]string{
+			"message": "Verification OTP sent to email",
+		})
+		return
+	}
+
+	utils.WriteJSON(w, http.StatusOK, map[string]string{
+		"message": "Verification OTP generated",
+		"otp":     otp,
+	})
 }
 
-
-
-
-
-
-
-
-
-
-
-
 func VerifyEmailHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nVerifyEmailHandler handling request: ", r)
 	var req VerifyEmailRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid input", http.StatusBadRequest)
+		utils.WriteError(w, http.StatusBadRequest, "Invalid input JSON")
 		return
 	}
 
-	fmt.Println("New register store: ", newRegisterStore)
-	var storedReq RegisterRequest
-	storedReq, exists := newRegisterStore[req.Email]
-	if !exists || req.OTP != storedReq.Otp {
-		http.Error(w, "Invalid OTP or Email", http.StatusUnauthorized)
+	email := strings.TrimSpace(strings.ToLower(req.Email))
+	otp := strings.TrimSpace(req.OTP)
+	if email == "" || otp == "" {
+		utils.WriteError(w, http.StatusUnauthorized, "Invalid OTP or Email")
 		return
 	}
 
-	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(storedReq.Password), bcrypt.DefaultCost)
+	otpMu.Lock()
+	entry, exists := newRegisterStore[email]
+	valid := exists && time.Now().Before(entry.ExpiresAt) && entry.Req.Otp != "" && otp == entry.Req.Otp
+	if valid {
+		delete(newRegisterStore, email)
+	}
+	otpMu.Unlock()
+
+	if !valid {
+		utils.WriteError(w, http.StatusUnauthorized, "Invalid or expired OTP")
+		return
+	}
+
+	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(entry.Req.Password), bcrypt.DefaultCost)
 	if err != nil {
-		http.Error(w, "Internal error", http.StatusInternalServerError)
+		utils.WriteError(w, http.StatusInternalServerError, "Internal error hashing password")
 		return
+	}
+
+	fullName := entry.Req.FullName
+	if fullName == "" {
+		fullName = strings.Split(entry.Req.Email, "@")[0]
 	}
 
 	user := models.User{
-		Email:    storedReq.Email,
+		Email:    entry.Req.Email,
 		Password: string(hashedPassword),
-		UserType: storedReq.Role,
+		UserType: entry.Req.Role,
+		UserDetails: models.UserDetails{
+			FullName: fullName,
+		},
 	}
 
 	if err := db.DB.Create(&user).Error; err != nil {
-		http.Error(w, "User already exists or DB error", http.StatusBadRequest)
+		utils.WriteError(w, http.StatusBadRequest, "User already exists or DB error")
 		return
 	}
 
-	fmt.Println("user.ID: ", user.ID)
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"id" : user.ID,
-		"exp": time.Now().Add(24 * time.Hour).Unix(),
-	})
-	// Remove below 2 lines
-	s := token.Claims.(jwt.MapClaims)
-	fmt.Println(s)
-
-	secret := os.Getenv("SECRET_KEY")
-	tokenString, err := token.SignedString([]byte(secret))
+	tokenString, err := signJWT(user)
 	if err != nil {
-		http.Error(w, "Token generation failed", http.StatusInternalServerError)
+		utils.WriteError(w, http.StatusInternalServerError, "Token generation failed: "+err.Error())
 		return
 	}
 
-	delete(newRegisterStore, storedReq.Email)
+	_ = db.DB.Preload("UserDetails").First(&user, user.ID).Error
 
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(map[string]string{"token": tokenString})
+	utils.WriteJSON(w, http.StatusCreated, map[string]any{
+		"token": tokenString,
+		"user":  user,
+	})
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 func LoginHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nLoginHandler handling request: ", r)
 	var req LoginRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid input", http.StatusBadRequest)
+		utils.WriteError(w, http.StatusBadRequest, "Invalid input JSON")
 		return
 	}
 
+	email := strings.TrimSpace(strings.ToLower(req.Email))
 	var user models.User
-	if err := db.DB.Where("email = ?", strings.TrimSpace(req.Email)).First(&user).Error; err != nil {
-		http.Error(w, "Invalid email or password", http.StatusUnauthorized)
+	if err := db.DB.Preload("UserDetails").Where("email = ?", email).First(&user).Error; err != nil {
+		utils.WriteError(w, http.StatusUnauthorized, "Invalid email or password")
 		return
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(req.Password)); err != nil {
-		http.Error(w, "Invalid email or password", http.StatusUnauthorized)
+		utils.WriteError(w, http.StatusUnauthorized, "Invalid email or password")
 		return
 	}
 
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"id" : user.ID,
-		"exp":   time.Now().Add(24 * time.Hour).Unix(),
-	})
-
-	secret := os.Getenv("SECRET_KEY")
-	tokenString, err := token.SignedString([]byte(secret))
+	tokenString, err := signJWT(user)
 	if err != nil {
-		http.Error(w, "Token generation failed", http.StatusInternalServerError)
+		utils.WriteError(w, http.StatusInternalServerError, "Token generation failed: "+err.Error())
 		return
 	}
 
-	w.WriteHeader(http.StatusAccepted)
-	json.NewEncoder(w).Encode(map[string]string{"token": tokenString})
+	utils.WriteJSON(w, http.StatusOK, map[string]any{
+		"token": tokenString,
+		"user":  user,
+	})
 }
-
-
-
-
-
-
-
-
-
-
 
 func ForgotPasswordHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nForgotPasswordHandler handling request: ", r)
-	var req ForgotPassword
-	var fpCompleteReq ChangePassword
-	var user models.User
-	
+	var req ForgotPasswordRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid Body Value", http.StatusUnprocessableEntity)
-	}
-
-	req.Email = strings.TrimSpace(req.Email)
-	result := db.DB.Last(&user, "email = ?", req.Email)
-	if result.Error != nil {
-		http.Error(w, fmt.Sprintf("User with email('%s') do not exist", strings.TrimSpace(req.Email)), http.StatusNotFound)
-		return 
-	}
-
-	otp := fmt.Sprintf("%06d", time.Now().UnixNano()%1000000)	
-	fpCompleteReq.Email = user.Email
-	fpCompleteReq.Otp = otp
-	passwordForgottenStore[user.Email] = fpCompleteReq
-
-	err := utils.SendOtpEmail(req.Email, otp, "Your OTP for forgot password identity verification from Online Quiz System")
-	if err != nil {
-		log.Println("Failed to send OTP on email:", err)
-		http.Error(w, "Unable to send OTP", http.StatusForbidden)
+		utils.WriteError(w, http.StatusUnprocessableEntity, "Invalid request body")
 		return
 	}
-	json.NewEncoder(w).Encode(map[string]string{"message": "Forgot password OTP sent to email"})
+
+	email := strings.TrimSpace(strings.ToLower(req.Email))
+	var user models.User
+	if err := db.DB.Where("email = ?", email).First(&user).Error; err != nil {
+		utils.WriteError(w, http.StatusNotFound, fmt.Sprintf("User with email '%s' does not exist", email))
+		return
+	}
+
+	otp, err := generateSecureOTP()
+	if err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to generate reset OTP")
+		return
+	}
+
+	otpMu.Lock()
+	passwordForgottenStore[user.Email] = passwordResetEntry{
+		Email:     user.Email,
+		Otp:       otp,
+		ExpiresAt: time.Now().Add(10 * time.Minute),
+	}
+	otpMu.Unlock()
+
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("SEND_OTP_FLAG")), "yes") {
+		if err := utils.SendOtpEmail(email, otp, "Your OTP for password reset from Online Quiz System"); err != nil {
+			log.Println("Failed to send reset OTP email:", err)
+			utils.WriteError(w, http.StatusBadGateway, "Unable to send OTP email")
+			return
+		}
+		utils.WriteJSON(w, http.StatusOK, map[string]string{
+			"message": "Forgot password OTP sent to email",
+		})
+		return
+	}
+
+	utils.WriteJSON(w, http.StatusOK, map[string]string{
+		"message": "Password reset OTP generated",
+		"otp":     otp,
+	})
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 func ChangePasswordHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nChangePasswordHandler handling request: ", r)
-	var req ChangePassword
-	var user models.User
-
+	var req ChangePasswordRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid Body Value", http.StatusUnprocessableEntity)
+		utils.WriteError(w, http.StatusUnprocessableEntity, "Invalid request body")
+		return
 	}
 
-	req.Email = strings.TrimSpace(req.Email)
-	result := db.DB.Last(&user, "email = ?", req.Email)
-	if result.Error != nil {
-		http.Error(w, fmt.Sprintf("User with email('%s') do not exist", strings.TrimSpace(req.Email)), http.StatusNotFound)
-		return 
+	email := strings.TrimSpace(strings.ToLower(req.Email))
+	otp := strings.TrimSpace(req.Otp)
+	if len(req.Password) < 6 {
+		utils.WriteError(w, http.StatusBadRequest, "New password must be at least 6 characters")
+		return
 	}
 
-	if strings.TrimSpace(req.Otp) != strings.TrimSpace(passwordForgottenStore[user.Email].Otp) {
-		http.Error(w, "OTP did not match", http.StatusUnauthorized)
-		return 
+	var user models.User
+	if err := db.DB.Where("email = ?", email).First(&user).Error; err != nil {
+		utils.WriteError(w, http.StatusNotFound, fmt.Sprintf("User with email '%s' does not exist", email))
+		return
+	}
+
+	otpMu.Lock()
+	entry, exists := passwordForgottenStore[user.Email]
+	valid := exists && time.Now().Before(entry.ExpiresAt) && entry.Otp != "" && otp != "" && otp == entry.Otp
+	if valid {
+		delete(passwordForgottenStore, user.Email)
+	}
+	otpMu.Unlock()
+
+	if !valid {
+		utils.WriteError(w, http.StatusUnauthorized, "Invalid or expired OTP")
+		return
 	}
 
 	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Internal error : %s", err.Error()), http.StatusInternalServerError)
+		utils.WriteError(w, http.StatusInternalServerError, "Internal error: "+err.Error())
 		return
 	}
 
-	uResult := db.DB.Model(&user).Update("password", string(hashedPassword))
-	if uResult.Error != nil {
-		http.Error(w, fmt.Sprintf("Internal error : %s", uResult.Error.Error()), http.StatusExpectationFailed)
-		return 
+	if err := db.DB.Model(&user).Update("password", string(hashedPassword)).Error; err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to update password")
+		return
 	}
 
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(map[string]string{"message": "Password is successfully changed."})
+	utils.WriteJSON(w, http.StatusOK, map[string]string{
+		"message": "Password is successfully changed.",
+	})
 }
 
+// ######################################## Current User Profile ########################################
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-// ################################################ Get Current User Profile #################################
-func RetrieveCurrentUserProfileHandler(w http.ResponseWriter, r *http.Request){
-	log.Println("\n\nCreateUserHandler handling request: ", r)
-	user, _, err := utils.AuthorizeUser(r)
+func RetrieveCurrentUserProfileHandler(w http.ResponseWriter, r *http.Request) {
+	user, status, err := utils.AuthorizeUser(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		utils.WriteError(w, status, err.Error())
 		return
 	}
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(user)
+	utils.WriteJSON(w, http.StatusOK, user)
 }
 
+func UpdateCurrentUserProfileHandler(w http.ResponseWriter, r *http.Request) {
+	user, status, err := utils.AuthorizeUser(r)
+	if err != nil {
+		utils.WriteError(w, status, err.Error())
+		return
+	}
 
+	var req struct {
+		FullName     *string         `json:"full_name"`
+		Profession   *string         `json:"profession"`
+		BriefIntro   *string         `json:"brief_intro"`
+		ProfileImage *string         `json:"profile_image"`
+		Department   *string         `json:"department"`
+		ExtraInfo    *datatypes.JSON `json:"extra_json_info"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid JSON body")
+		return
+	}
 
+	var details models.UserDetails
+	findErr := db.DB.Where("user_id = ?", user.ID).First(&details).Error
+	if findErr != nil {
+		fullName := strings.Split(user.Email, "@")[0]
+		if req.FullName != nil && strings.TrimSpace(*req.FullName) != "" {
+			fullName = strings.TrimSpace(*req.FullName)
+		}
+		details = models.UserDetails{
+			UserID:        user.ID,
+			FullName:      fullName,
+			Profession:    req.Profession,
+			BriefIntro:    req.BriefIntro,
+			ProfileImage:  req.ProfileImage,
+			Department:    req.Department,
+			ExtraInfoJson: req.ExtraInfo,
+		}
+		if err := db.DB.Create(&details).Error; err != nil {
+			utils.WriteError(w, http.StatusInternalServerError, "Failed to create profile details")
+			return
+		}
+	} else {
+		updates := map[string]any{}
+		if req.FullName != nil && strings.TrimSpace(*req.FullName) != "" {
+			updates["full_name"] = strings.TrimSpace(*req.FullName)
+		}
+		if req.Profession != nil {
+			updates["profession"] = req.Profession
+		}
+		if req.BriefIntro != nil {
+			updates["brief_intro"] = req.BriefIntro
+		}
+		if req.ProfileImage != nil {
+			updates["profile_image"] = req.ProfileImage
+		}
+		if req.Department != nil {
+			updates["department"] = req.Department
+		}
+		if req.ExtraInfo != nil {
+			updates["extra_info_json"] = req.ExtraInfo
+		}
+		if len(updates) > 0 {
+			if err := db.DB.Model(&details).Updates(updates).Error; err != nil {
+				utils.WriteError(w, http.StatusInternalServerError, "Failed to update profile details")
+				return
+			}
+		}
+	}
 
+	var refreshed models.User
+	_ = db.DB.Preload("UserDetails").Preload("QuizEvents").Preload("EventResults").First(&refreshed, user.ID).Error
+	utils.WriteJSON(w, http.StatusOK, refreshed)
+}
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-/* ########################################## USER MODEL FUNCTIONS ################################## */
+/* ######################################## USER MODEL FUNCTIONS ######################################## */
 
 func CreateUserHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nCreateUserHandler handling request: ", r)
-	user, _, err := utils.AuthorizeUser(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
-		return
-	}
-	if user.UserType != "admin" {
-		http.Error(w, "Unauthorized: Only admins can create users", http.StatusUnauthorized)
+	if _, ok := requireAdmin(w, r); !ok {
 		return
 	}
 
-	var newUser models.User
-	if err := json.NewDecoder(r.Body).Decode(&newUser); err != nil {
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
+	var req struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+		UserType string `json:"user_type"`
+		FullName string `json:"full_name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
-	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(newUser.Password), bcrypt.DefaultCost)
-	if err != nil {
-		http.Error(w, "Error hashing password", http.StatusInternalServerError)
+	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
+	req.UserType = strings.TrimSpace(strings.ToLower(req.UserType))
+	req.FullName = strings.TrimSpace(req.FullName)
+	if req.Email == "" || len(req.Password) < 6 {
+		utils.WriteError(w, http.StatusBadRequest, "Valid email and password (min 6 chars) are required")
 		return
 	}
-	newUser.Password = string(hashedPassword)
+	if req.UserType != "admin" && req.UserType != "teacher" && req.UserType != "student" {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid user_type (admin, teacher, student)")
+		return
+	}
+
+	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Error hashing password")
+		return
+	}
+
+	fullName := req.FullName
+	if fullName == "" {
+		fullName = strings.Split(req.Email, "@")[0]
+	}
+
+	newUser := models.User{
+		Email:    req.Email,
+		Password: string(hashedPassword),
+		UserType: req.UserType,
+		UserDetails: models.UserDetails{
+			FullName: fullName,
+		},
+	}
 
 	if err := db.DB.Create(&newUser).Error; err != nil {
-		http.Error(w, "Failed to create user: "+err.Error(), http.StatusBadRequest)
+		utils.WriteError(w, http.StatusBadRequest, "Failed to create user: "+err.Error())
 		return
 	}
 
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(newUser)
+	utils.WriteJSON(w, http.StatusCreated, newUser)
 }
 
-
-
-
-
-
-
-
 func RetrieveUserListHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nRetrieveUserListHandler handling request: ", r)
-	_, _, err := utils.AuthorizeUser(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+	if _, ok := requireAdmin(w, r); !ok {
 		return
+	}
+
+	query := db.DB.Preload("UserDetails").Preload("QuizEvents").Preload("EventResults")
+	if strings.EqualFold(r.URL.Query().Get("include_deleted"), "true") {
+		query = query.Unscoped()
 	}
 
 	var users []models.User
-	if err := db.DB.Preload("UserDetails").Preload("QuizEvents").Preload("EventResults").Find(&users).Error; err != nil {
-		http.Error(w, "Could not fetch users", http.StatusInternalServerError)
+	if err := query.Order("id ASC").Find(&users).Error; err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Could not fetch users")
 		return
 	}
 
-	json.NewEncoder(w).Encode(users)
+	utils.WriteJSON(w, http.StatusOK, users)
 }
 
-
-
-
-
-
-
-
 func RetrieveUserDetailHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nRetrieveUserDetailHandler handling request: ", r)
-	_, _, err := utils.AuthorizeUser(r)
+	caller, status, err := utils.AuthorizeUser(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		utils.WriteError(w, status, err.Error())
 		return
 	}
 
-	idStr := r.URL.Query().Get("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
+	id, err := strconv.Atoi(r.URL.Query().Get("id"))
+	if err != nil || id <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid ID")
+		return
+	}
+
+	if caller.UserType != "admin" && caller.ID != uint(id) {
+		utils.WriteError(w, http.StatusForbidden, "Forbidden")
 		return
 	}
 
 	var user models.User
-	if err := db.DB.Preload("UserDetails").Preload("QuizEvent").Preload("EventResult").First(&user, id).Error; err != nil {
-		http.Error(w, "User not found", http.StatusNotFound)
+	if err := db.DB.Preload("UserDetails").Preload("QuizEvents").Preload("EventResults").First(&user, id).Error; err != nil {
+		utils.WriteError(w, http.StatusNotFound, "User not found")
 		return
 	}
 
-	json.NewEncoder(w).Encode(user)
+	utils.WriteJSON(w, http.StatusOK, user)
 }
 
-
-
-
-
-
-
 func UpdateUserPatchHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nUpdateUserPatchHandler handling request: ", r)
-	_, _, err := utils.AuthorizeUser(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+	if _, ok := requireAdmin(w, r); !ok {
 		return
 	}
 
-	idStr := r.URL.Query().Get("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
+	id, err := strconv.Atoi(r.URL.Query().Get("id"))
+	if err != nil || id <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid ID")
 		return
 	}
 
 	var updates map[string]any
 	if err := json.NewDecoder(r.Body).Decode(&updates); err != nil {
-		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		utils.WriteError(w, http.StatusBadRequest, "Invalid JSON")
 		return
 	}
 
-	// Do not allow password updates here without hashing
-	if password, ok := updates["password"]; ok {
-		hashedPassword, err := bcrypt.GenerateFromPassword([]byte(password.(string)), bcrypt.DefaultCost)
-		if err != nil {
-			http.Error(w, "Error hashing password", http.StatusInternalServerError)
-			return
-		}
-		updates["password"] = string(hashedPassword)
-	}
-
-	if err := db.DB.Model(&models.User{}).Where("id = ?", id).Updates(updates).Error; err != nil {
-		http.Error(w, "Failed to update user", http.StatusInternalServerError)
-		return
-	}
-
-	if _, ok := updates["deleted_at"]; ok {
+	if _, hasRestore := updates["deleted_at"]; hasRestore {
 		var user models.User
 		if err := db.DB.Unscoped().First(&user, id).Error; err != nil {
-			http.Error(w, "User not found (even among soft-deleted)", http.StatusNotFound)
+			utils.WriteError(w, http.StatusNotFound, "User not found")
 			return
 		}
 		if err := db.DB.Unscoped().Model(&user).Update("deleted_at", nil).Error; err != nil {
-			http.Error(w, "Failed to restore user", http.StatusInternalServerError)
+			utils.WriteError(w, http.StatusInternalServerError, "Failed to restore user")
+			return
+		}
+		delete(updates, "deleted_at")
+	}
+
+	allowed := map[string]any{}
+	if emailVal, ok := updates["email"].(string); ok && strings.TrimSpace(emailVal) != "" {
+		allowed["email"] = strings.TrimSpace(strings.ToLower(emailVal))
+	}
+	if roleVal, ok := updates["user_type"].(string); ok {
+		roleVal = strings.TrimSpace(strings.ToLower(roleVal))
+		if roleVal != "admin" && roleVal != "teacher" && roleVal != "student" {
+			utils.WriteError(w, http.StatusBadRequest, "Invalid user_type")
+			return
+		}
+		allowed["user_type"] = roleVal
+	}
+	if passVal, ok := updates["password"].(string); ok && passVal != "" {
+		if len(passVal) < 6 {
+			utils.WriteError(w, http.StatusBadRequest, "Password must be at least 6 characters")
+			return
+		}
+		hashed, hashErr := bcrypt.GenerateFromPassword([]byte(passVal), bcrypt.DefaultCost)
+		if hashErr != nil {
+			utils.WriteError(w, http.StatusInternalServerError, "Error hashing password")
+			return
+		}
+		allowed["password"] = string(hashed)
+	}
+
+	if len(allowed) > 0 {
+		if err := db.DB.Model(&models.User{}).Where("id = ?", id).Updates(allowed).Error; err != nil {
+			utils.WriteError(w, http.StatusInternalServerError, "Failed to update user")
 			return
 		}
 	}
 
-	json.NewEncoder(w).Encode(map[string]string{"message": "User updated successfully"})
+	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "User updated successfully"})
 }
 
-
-
-
-
-
-
 func SoftDeleteUserHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nSoftDeleteUserHandler handling request: ", r)
-	_, _, err := utils.AuthorizeUser(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+	admin, ok := requireAdmin(w, r)
+	if !ok {
 		return
 	}
 
-	idStr := r.URL.Query().Get("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
+	id, err := strconv.Atoi(r.URL.Query().Get("id"))
+	if err != nil || id <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid ID")
+		return
+	}
+	if admin.ID == uint(id) {
+		utils.WriteError(w, http.StatusBadRequest, "Admins cannot delete their own active account")
 		return
 	}
 
 	if err := db.DB.Delete(&models.User{}, id).Error; err != nil {
-		http.Error(w, "Failed to delete user", http.StatusInternalServerError)
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to delete user")
 		return
 	}
 
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]string{"message": "User soft-deleted successfully"})
+	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "User soft-deleted successfully"})
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-/* ########################################## USER DETAIL MODEL FUNCTIONS ################################## */
+/* ######################################## USER DETAIL MODEL FUNCTIONS ######################################## */
 
 func CreateUserDetailsHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nCreateUserDetailsHandler handling request: ", r)
-	user, _, err := utils.AuthorizeUser(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
-		return
-	}
-
-	if user.UserType != "admin" {
-		http.Error(w, "Unauthorized: Only admins can create userDetails details", http.StatusUnauthorized)
+	if _, ok := requireAdmin(w, r); !ok {
 		return
 	}
 
 	var newUserDetails models.UserDetails
 	if err := json.NewDecoder(r.Body).Decode(&newUserDetails); err != nil {
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		utils.WriteError(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
 	if newUserDetails.UserID != 0 {
-		var user models.User
-		result := db.DB.First(&user, newUserDetails.UserID)
-		if result.Error != nil {
-			http.Error(w, 
-				fmt.Sprintf("User id is present but User not found in the database: %s", result.Error.Error()), 
-				http.StatusNotFound)
-			return 
+		var targetUser models.User
+		if err := db.DB.First(&targetUser, newUserDetails.UserID).Error; err != nil {
+			utils.WriteError(w, http.StatusNotFound, "Referenced user not found")
+			return
 		}
-		newUserDetails.User = &user;
 	}
 
 	if err := db.DB.Create(&newUserDetails).Error; err != nil {
-		http.Error(w, "Failed to create userDetail: "+err.Error(), http.StatusBadRequest)
+		utils.WriteError(w, http.StatusBadRequest, "Failed to create userDetail: "+err.Error())
 		return
 	}
 
-
-
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(newUserDetails)
+	utils.WriteJSON(w, http.StatusCreated, newUserDetails)
 }
 
-
-
-
-
-
-
-
 func RetrieveUserDetailsListHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nRetrieveUserDetailsListHandler handling request: ", r)
-	_, _, err := utils.AuthorizeUser(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+	if _, ok := requireAdmin(w, r); !ok {
 		return
 	}
 
 	var listUserDetails []models.UserDetails
 	if err := db.DB.Find(&listUserDetails).Error; err != nil {
-		http.Error(w, "Could not fetch list of userDetails", http.StatusInternalServerError)
+		utils.WriteError(w, http.StatusInternalServerError, "Could not fetch list of userDetails")
 		return
 	}
 
-	json.NewEncoder(w).Encode(listUserDetails)
+	utils.WriteJSON(w, http.StatusOK, listUserDetails)
 }
 
-
-
-
-
-
-
-
 func RetrieveUserDetailsDetailHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nRetrieveUserDetailsDetailHandler handling request: ", r)
-	_, _, err := utils.AuthorizeUser(r)
+	caller, status, err := utils.AuthorizeUser(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		utils.WriteError(w, status, err.Error())
 		return
 	}
 
-	idStr := r.URL.Query().Get("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
+	id, err := strconv.Atoi(r.URL.Query().Get("id"))
+	if err != nil || id <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid ID")
 		return
 	}
 
 	var userDetails models.UserDetails
 	if err := db.DB.First(&userDetails, id).Error; err != nil {
-		http.Error(w, "UserDetails not found", http.StatusNotFound)
+		utils.WriteError(w, http.StatusNotFound, "UserDetails not found")
 		return
 	}
 
-	json.NewEncoder(w).Encode(userDetails)
+	if caller.UserType != "admin" && userDetails.UserID != caller.ID {
+		utils.WriteError(w, http.StatusForbidden, "Forbidden")
+		return
+	}
+
+	utils.WriteJSON(w, http.StatusOK, userDetails)
 }
 
-
-
-
-
-
-
 func UpdateUserDetailsPatchHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nUpdateUserDetailsPatchHandler handling request: ", r)
-	_, _, err := utils.AuthorizeUser(r)
+	caller, status, err := utils.AuthorizeUser(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		utils.WriteError(w, status, err.Error())
 		return
 	}
 
-	idStr := r.URL.Query().Get("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
+	id, err := strconv.Atoi(r.URL.Query().Get("id"))
+	if err != nil || id <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid ID")
+		return
+	}
+
+	var existing models.UserDetails
+	if err := db.DB.Unscoped().First(&existing, id).Error; err != nil {
+		utils.WriteError(w, http.StatusNotFound, "UserDetails not found")
+		return
+	}
+
+	if caller.UserType != "admin" && existing.UserID != caller.ID {
+		utils.WriteError(w, http.StatusForbidden, "Forbidden")
 		return
 	}
 
 	var updates map[string]any
 	if err := json.NewDecoder(r.Body).Decode(&updates); err != nil {
-		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		utils.WriteError(w, http.StatusBadRequest, "Invalid JSON")
 		return
 	}
 
-	if err := db.DB.Model(&models.UserDetails{}).Where("id = ?", id).Updates(updates).Error; err != nil {
-		http.Error(w, "Failed to update userDetails", http.StatusInternalServerError)
-		return
-	}
-
-	if _, ok := updates["deleted_at"]; ok {
-		var userDetail models.UserDetails
-		if err := db.DB.Unscoped().First(&userDetail, id).Error; err != nil {
-			http.Error(w, "userDetail not found (even among soft-deleted)", http.StatusNotFound)
+	if _, ok := updates["deleted_at"]; ok && caller.UserType == "admin" {
+		if err := db.DB.Unscoped().Model(&existing).Update("deleted_at", nil).Error; err != nil {
+			utils.WriteError(w, http.StatusInternalServerError, "Failed to restore userDetails")
 			return
 		}
-		if err := db.DB.Unscoped().Model(&userDetail).Update("deleted_at", nil).Error; err != nil {
-			http.Error(w, "Failed to restore userDetails", http.StatusInternalServerError)
+		delete(updates, "deleted_at")
+	}
+
+	delete(updates, "id")
+	delete(updates, "user_id")
+
+	if len(updates) > 0 {
+		if err := db.DB.Model(&models.UserDetails{}).Where("id = ?", id).Updates(updates).Error; err != nil {
+			utils.WriteError(w, http.StatusInternalServerError, "Failed to update userDetails")
 			return
 		}
 	}
 
-	json.NewEncoder(w).Encode(map[string]string{"message": "userDetails updated successfully"})
+	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "userDetails updated successfully"})
 }
 
-
-
-
-
-
-
 func SoftDeleteUserDetailsHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nSoftDeleteUserDetailsHandler handling request: ", r)
-	_, _, err := utils.AuthorizeUser(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+	if _, ok := requireAdmin(w, r); !ok {
 		return
 	}
 
-	idStr := r.URL.Query().Get("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
+	id, err := strconv.Atoi(r.URL.Query().Get("id"))
+	if err != nil || id <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid ID")
 		return
 	}
 
 	if err := db.DB.Delete(&models.UserDetails{}, id).Error; err != nil {
-		http.Error(w, "Failed to delete userDetail", http.StatusInternalServerError)
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to delete userDetail")
 		return
 	}
 
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]string{"message": "UserDetail soft-deleted successfully"})
+	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "UserDetail soft-deleted successfully"})
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-/* ########################################## QUIZ EVENT MODEL FUNCTIONS ################################## */
+/* ######################################## QUIZ EVENT MODEL FUNCTIONS ######################################## */
 
 func CreateQuizEventHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nCreateQuizEventHandler handling request: ", r)
-	user, _, err := utils.AuthorizeUser(r)
+	user, status, err := utils.AuthorizeUser(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		utils.WriteError(w, status, err.Error())
 		return
 	}
 
 	if user.UserType != "admin" && user.UserType != "teacher" {
-		http.Error(w, "Unauthorized: Only admins & teachers can create QuizEvent", http.StatusUnauthorized)
+		utils.WriteError(w, http.StatusForbidden, "Unauthorized: Only admins & teachers can create QuizEvent")
 		return
 	}
 
 	var reqBody map[string]any
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		utils.WriteError(w, http.StatusBadRequest, "Invalid request body")
+		return
 	}
 
 	quizJson, ok := reqBody["quiz_json"].(map[string]any)
 	if !ok {
-		http.Error(w, "quiz_json is not a map[string]any type or quiz_json is not provided", http.StatusBadRequest)
-		return 
+		utils.WriteError(w, http.StatusBadRequest, "quiz_json must be a JSON object")
+		return
 	}
-	
-	
-	var newQuizEvent models.QuizEvent
-	if _, err := newQuizEvent.SetQuizJsonFileMap(quizJson); err != nil {
-		http.Error(w, "Internal json file writing error "+err.Error(), http.StatusInternalServerError)
-		return 
+	quizName, ok := reqBody["quiz_event_name"].(string)
+	if !ok || strings.TrimSpace(quizName) == "" {
+		utils.WriteError(w, http.StatusBadRequest, "quiz_event_name is required")
+		return
 	}
 
-	newQuizEvent.QuizEventName = reqBody["quiz_event_name"].(string)
-	newQuizEvent.UserID = user.ID
+	newQuizEvent := models.QuizEvent{
+		QuizEventName: strings.TrimSpace(quizName),
+		UserID:        user.ID,
+	}
+	if _, err := newQuizEvent.SetQuizJsonFileMap(quizJson); err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Internal json file writing error: "+err.Error())
+		return
+	}
 
 	if err := db.DB.Create(&newQuizEvent).Error; err != nil {
-		http.Error(w, "Failed to create QuizEvent: " + err.Error(), http.StatusBadRequest)
+		utils.WriteError(w, http.StatusBadRequest, "Failed to create QuizEvent: "+err.Error())
 		return
 	}
 
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(newQuizEvent)
+	utils.WriteJSON(w, http.StatusCreated, newQuizEvent)
 }
 
-
-
-
-
-
-
-
 func RetrieveQuizEventListHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nRetrieveQuizEventListHandler handling request: ", r)
-	_, _, err := utils.AuthorizeUser(r)
+	user, status, err := utils.AuthorizeUser(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		utils.WriteError(w, status, err.Error())
 		return
+	}
+
+	query := db.DB.Preload("EventResults")
+	if user.UserType == "admin" {
+		if strings.EqualFold(r.URL.Query().Get("include_deleted"), "true") {
+			query = query.Unscoped()
+		}
+	} else {
+		query = query.Where("user_id = ?", user.ID)
 	}
 
 	var listQuizEvent []models.QuizEvent
-	if err := db.DB.Preload("EventResult").Find(&listQuizEvent).Error; err != nil {
-		http.Error(w, "Could not fetch list of QuizEvents", http.StatusInternalServerError)
+	if err := query.Order("id DESC").Find(&listQuizEvent).Error; err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Could not fetch list of QuizEvents")
 		return
 	}
 
-	json.NewEncoder(w).Encode(listQuizEvent)
+	utils.WriteJSON(w, http.StatusOK, listQuizEvent)
 }
 
-
-
-
-
-
-
-
 func RetrieveQuizEventDetailHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nRetrieveQuizEventDetailHandler handling request: ", r)
-	_, _, err := utils.AuthorizeUser(r)
+	_, status, err := utils.AuthorizeUser(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		utils.WriteError(w, status, err.Error())
 		return
 	}
 
-	idStr := r.URL.Query().Get("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
+	id, err := strconv.Atoi(r.URL.Query().Get("id"))
+	if err != nil || id <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid ID")
 		return
 	}
 
 	var quizEvent models.QuizEvent
 	if err := db.DB.First(&quizEvent, id).Error; err != nil {
-		http.Error(w, "QuizEvent not found", http.StatusNotFound)
+		utils.WriteError(w, http.StatusNotFound, "QuizEvent not found")
 		return
 	}
 
-	json.NewEncoder(w).Encode(quizEvent)
+	utils.WriteJSON(w, http.StatusOK, quizEvent)
 }
 
-
-
-
-
-
-
 func UpdateQuizEventPatchHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nUpdateQuizEventPatchHandler handling request: ", r)
-	_, _, err := utils.AuthorizeUser(r)
+	user, status, err := utils.AuthorizeUser(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		utils.WriteError(w, status, err.Error())
 		return
 	}
 
-	idStr := r.URL.Query().Get("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
+	id, err := strconv.Atoi(r.URL.Query().Get("id"))
+	if err != nil || id <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid ID")
+		return
+	}
+
+	var quizEvent models.QuizEvent
+	if err := db.DB.Unscoped().First(&quizEvent, id).Error; err != nil {
+		utils.WriteError(w, http.StatusNotFound, "QuizEvent not found")
+		return
+	}
+
+	if user.UserType != "admin" && quizEvent.UserID != user.ID {
+		utils.WriteError(w, http.StatusForbidden, "Forbidden")
 		return
 	}
 
 	var updates map[string]any
 	if err := json.NewDecoder(r.Body).Decode(&updates); err != nil {
-		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		utils.WriteError(w, http.StatusBadRequest, "Invalid JSON")
 		return
 	}
 
-	if err := db.DB.Model(&models.QuizEvent{}).Where("id = ?", id).Updates(updates).Error; err != nil {
-		http.Error(w, "Failed to update QuizEvent", http.StatusInternalServerError)
-		return
-	}
-
-	if _, ok := updates["deleted_at"]; ok {
-		var quizEvent models.QuizEvent
-		if err := db.DB.Unscoped().First(&quizEvent, id).Error; err != nil {
-			http.Error(w, "QuizEvent not found (even among soft-deleted)", http.StatusNotFound)
-			return
-		}
+	if _, ok := updates["deleted_at"]; ok && user.UserType == "admin" {
 		if err := db.DB.Unscoped().Model(&quizEvent).Update("deleted_at", nil).Error; err != nil {
-			http.Error(w, "Failed to restore QuizEvent", http.StatusInternalServerError)
+			utils.WriteError(w, http.StatusInternalServerError, "Failed to restore QuizEvent")
+			return
+		}
+		delete(updates, "deleted_at")
+	}
+
+	delete(updates, "id")
+	delete(updates, "user_id")
+
+	if len(updates) > 0 {
+		if err := db.DB.Model(&models.QuizEvent{}).Where("id = ?", id).Updates(updates).Error; err != nil {
+			utils.WriteError(w, http.StatusInternalServerError, "Failed to update QuizEvent")
 			return
 		}
 	}
 
-	json.NewEncoder(w).Encode(map[string]string{"message": "QuizEvent updated successfully"})
+	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "QuizEvent updated successfully"})
 }
 
-
-
-
-
-
-
 func SoftDeleteQuizEventHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nSoftDeleteQuizEventHandler handling request: ", r)
-	_, _, err := utils.AuthorizeUser(r)
+	user, status, err := utils.AuthorizeUser(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		utils.WriteError(w, status, err.Error())
 		return
 	}
 
-	idStr := r.URL.Query().Get("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
+	id, err := strconv.Atoi(r.URL.Query().Get("id"))
+	if err != nil || id <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid ID")
+		return
+	}
+
+	var quizEvent models.QuizEvent
+	if err := db.DB.First(&quizEvent, id).Error; err != nil {
+		utils.WriteError(w, http.StatusNotFound, "QuizEvent not found")
+		return
+	}
+
+	if user.UserType != "admin" && quizEvent.UserID != user.ID {
+		utils.WriteError(w, http.StatusForbidden, "Forbidden")
 		return
 	}
 
 	if err := db.DB.Delete(&models.QuizEvent{}, id).Error; err != nil {
-		http.Error(w, "Failed to delete QuizEvent", http.StatusInternalServerError)
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to delete QuizEvent")
 		return
 	}
 
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]string{"message": "QuizEvent soft-deleted successfully"})
+	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "QuizEvent soft-deleted successfully"})
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-/* ########################################## EVENT RESULT MODEL FUNCTIONS ################################## */
+/* ######################################## EVENT RESULT MODEL FUNCTIONS ######################################## */
 
 func CreateEventResultHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nCreateEventResultHandler handling request: ", r)
-	// s, err := io.ReadAll(r.Body)
-	// if err != nil {
-	// 	http.Error(w, "Internal Error: "+err.Error(), http.StatusInternalServerError)
-	// 	return
-	// }
-	// for char := range s {
-	// 	fmt.Printf("%c", s[char])
-	// }
-
-	user, _, err := utils.AuthorizeUser(r)
+	user, status, err := utils.AuthorizeUser(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		utils.WriteError(w, status, err.Error())
 		return
 	}
 
 	if user.UserType != "admin" && user.UserType != "teacher" {
-		http.Error(w, "Unauthorized: Only admins & teachers can create EventResult", http.StatusUnauthorized)
+		utils.WriteError(w, http.StatusForbidden, "Unauthorized: Only admins & teachers can create EventResult")
 		return
 	}
-
 
 	var eventResult models.EventResult
 	if err := json.NewDecoder(r.Body).Decode(&eventResult); err != nil {
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-	}
-	
-	if err := db.DB.Create(&eventResult).Error; err != nil {
-		http.Error(w, "Failed to create EventResult: " + err.Error(), http.StatusBadRequest)
+		utils.WriteError(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(eventResult)
+	if err := db.DB.Create(&eventResult).Error; err != nil {
+		utils.WriteError(w, http.StatusBadRequest, "Failed to create EventResult: "+err.Error())
+		return
+	}
+
+	utils.WriteJSON(w, http.StatusCreated, eventResult)
 }
 
-
-
-
-
-
-
-
 func RetrieveEventResultListHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nRetrieveEventResultListHandler handling request: ", r)
-	_, _, err := utils.AuthorizeUser(r)
+	user, status, err := utils.AuthorizeUser(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		utils.WriteError(w, status, err.Error())
 		return
+	}
+
+	query := db.DB.Preload("QuizEvent").Preload("User").Preload("User.UserDetails")
+	if user.UserType == "admin" {
+		if strings.EqualFold(r.URL.Query().Get("include_deleted"), "true") {
+			query = query.Unscoped()
+		}
+	} else {
+		query = query.Where("user_id = ?", user.ID)
 	}
 
 	var listEventResult []models.EventResult
-	if err := db.DB.Preload("QuizEvent").Find(&listEventResult).Error; err != nil {
-		http.Error(w, "Could not fetch list of EventResults", http.StatusInternalServerError)
+	if err := query.Order("id DESC").Find(&listEventResult).Error; err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, "Could not fetch list of EventResults")
 		return
 	}
 
-	json.NewEncoder(w).Encode(listEventResult)
+	utils.WriteJSON(w, http.StatusOK, listEventResult)
 }
 
-
-
-
-
-
-
-
 func RetrieveEventResultDetailHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nRetrieveEventResultDetailHandler handling request: ", r)
-	_, _, err := utils.AuthorizeUser(r)
+	user, status, err := utils.AuthorizeUser(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+		utils.WriteError(w, status, err.Error())
 		return
 	}
 
-	idStr := r.URL.Query().Get("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
+	id, err := strconv.Atoi(r.URL.Query().Get("id"))
+	if err != nil || id <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid ID")
 		return
 	}
 
 	var eventResult models.EventResult
 	if err := db.DB.Preload("QuizEvent").First(&eventResult, id).Error; err != nil {
-		http.Error(w, "EventResult not found", http.StatusNotFound)
+		utils.WriteError(w, http.StatusNotFound, "EventResult not found")
 		return
 	}
 
-	json.NewEncoder(w).Encode(eventResult)
+	if user.UserType != "admin" && eventResult.UserID != user.ID && eventResult.QuizEvent.UserID != user.ID {
+		utils.WriteError(w, http.StatusForbidden, "Forbidden")
+		return
+	}
+
+	utils.WriteJSON(w, http.StatusOK, eventResult)
 }
 
-
-
-
-
-
-
 func UpdateEventResultPatchHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nUpdateEventResultPatchHandler handling request: ", r)
-	_, _, err := utils.AuthorizeUser(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+	if _, ok := requireAdmin(w, r); !ok {
 		return
 	}
 
-	idStr := r.URL.Query().Get("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
+	id, err := strconv.Atoi(r.URL.Query().Get("id"))
+	if err != nil || id <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid ID")
 		return
 	}
 
 	var updates map[string]any
 	if err := json.NewDecoder(r.Body).Decode(&updates); err != nil {
-		http.Error(w, "Invalid JSON", http.StatusBadRequest)
-		return
-	}
-
-	if err := db.DB.Model(&models.EventResult{}).Where("id = ?", id).Updates(updates).Error; err != nil {
-		http.Error(w, "Failed to update EventResult", http.StatusInternalServerError)
+		utils.WriteError(w, http.StatusBadRequest, "Invalid JSON")
 		return
 	}
 
 	if _, ok := updates["deleted_at"]; ok {
 		var eventResult models.EventResult
 		if err := db.DB.Unscoped().First(&eventResult, id).Error; err != nil {
-			http.Error(w, "EventResult not found (even among soft-deleted)", http.StatusNotFound)
+			utils.WriteError(w, http.StatusNotFound, "EventResult not found")
 			return
 		}
 		if err := db.DB.Unscoped().Model(&eventResult).Update("deleted_at", nil).Error; err != nil {
-			http.Error(w, "Failed to restore EventResult", http.StatusInternalServerError)
+			utils.WriteError(w, http.StatusInternalServerError, "Failed to restore EventResult")
+			return
+		}
+		delete(updates, "deleted_at")
+	}
+
+	delete(updates, "id")
+
+	if len(updates) > 0 {
+		if err := db.DB.Model(&models.EventResult{}).Where("id = ?", id).Updates(updates).Error; err != nil {
+			utils.WriteError(w, http.StatusInternalServerError, "Failed to update EventResult")
 			return
 		}
 	}
 
-	json.NewEncoder(w).Encode(map[string]string{"message": "EventResult updated successfully"})
+	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "EventResult updated successfully"})
 }
 
-
-
-
-
-
-
 func SoftDeleteEventResultHandler(w http.ResponseWriter, r *http.Request) {
-	log.Println("\n\nSoftDeleteEventResultHandler handling request: ", r)
-	_, _, err := utils.AuthorizeUser(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
+	if _, ok := requireAdmin(w, r); !ok {
 		return
 	}
 
-	idStr := r.URL.Query().Get("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
+	id, err := strconv.Atoi(r.URL.Query().Get("id"))
+	if err != nil || id <= 0 {
+		utils.WriteError(w, http.StatusBadRequest, "Invalid ID")
 		return
 	}
 
 	if err := db.DB.Delete(&models.EventResult{}, id).Error; err != nil {
-		http.Error(w, "Failed to delete EventResult", http.StatusInternalServerError)
+		utils.WriteError(w, http.StatusInternalServerError, "Failed to delete EventResult")
 		return
 	}
 
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]string{"message": "EventResult soft-deleted successfully"})
+	utils.WriteJSON(w, http.StatusOK, map[string]string{"message": "EventResult soft-deleted successfully"})
 }
-
