@@ -18,6 +18,28 @@ import (
 	"OnlineQuizSystem/utils"
 )
 
+type corsWildcardPattern struct {
+	schemePrefix string // e.g. "https://"
+	domainSuffix string // e.g. ".vercel.app"
+}
+
+func (p corsWildcardPattern) matches(origin string) bool {
+	if len(origin) <= len(p.schemePrefix)+len(p.domainSuffix) {
+		return false
+	}
+	if !strings.HasPrefix(origin, p.schemePrefix) || !strings.HasSuffix(origin, p.domainSuffix) {
+		return false
+	}
+	sub := origin[len(p.schemePrefix) : len(origin)-len(p.domainSuffix)]
+	if sub == "" || strings.HasPrefix(sub, ".") || strings.HasSuffix(sub, ".") {
+		return false
+	}
+	if strings.ContainsAny(sub, "/?#@:\\ \t\r\n") {
+		return false
+	}
+	return true
+}
+
 func corsMiddleware(next http.Handler) http.Handler {
 	allowedOrigins := strings.TrimSpace(os.Getenv("CORS_ALLOWED_ORIGINS"))
 	if allowedOrigins == "" {
@@ -25,23 +47,51 @@ func corsMiddleware(next http.Handler) http.Handler {
 	}
 	wildcard := allowedOrigins == "*"
 	var allowedSet map[string]struct{}
+	var wildcardPatterns []corsWildcardPattern
 	if !wildcard {
 		allowedSet = make(map[string]struct{})
 		for _, candidate := range strings.Split(allowedOrigins, ",") {
-			if trimmed := strings.TrimSpace(candidate); trimmed != "" {
-				allowedSet[trimmed] = struct{}{}
+			trimmed := strings.TrimRight(strings.TrimSpace(candidate), "/")
+			if trimmed == "" {
+				continue
+			}
+			if trimmed == "*" {
+				wildcard = true
+				break
+			}
+			if scheme, domain, ok := strings.Cut(trimmed, "://*."); ok {
+				if (scheme == "http" || scheme == "https") && domain != "" && !strings.HasPrefix(domain, ".") && !strings.ContainsAny(domain, "/*?#@ \t") {
+					wildcardPatterns = append(wildcardPatterns, corsWildcardPattern{
+						schemePrefix: scheme + "://",
+						domainSuffix: "." + domain,
+					})
+				}
+				continue
+			}
+			allowedSet[trimmed] = struct{}{}
+		}
+	}
+
+	isOriginAllowed := func(origin string) bool {
+		if _, ok := allowedSet[origin]; ok {
+			return true
+		}
+		for _, pattern := range wildcardPatterns {
+			if pattern.matches(origin) {
+				return true
 			}
 		}
+		return false
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		if wildcard {
 			h.Set("Access-Control-Allow-Origin", "*")
-		} else if origin := r.Header.Get("Origin"); origin != "" {
-			if _, ok := allowedSet[origin]; ok {
+		} else {
+			h.Add("Vary", "Origin")
+			if origin := r.Header.Get("Origin"); origin != "" && isOriginAllowed(origin) {
 				h.Set("Access-Control-Allow-Origin", origin)
-				h.Set("Vary", "Origin")
 			}
 		}
 

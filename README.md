@@ -20,10 +20,14 @@ Go HTTP + WebSocket backend for **Quizzer**, a real-time online quiz platform wi
 
 ```text
 backend/
+├── .dockerignore
 ├── .env.example        # Environment configuration template (SQLite/MySQL, media upload dir)
 ├── .gitignore
+├── DEPLOY.md           # Production deployment guide (Vercel + GCP Always Free e2-micro)
+├── Dockerfile          # Multi-stage static Go build for container / Cloud Run portability
 ├── README.md
 ├── SCALING.md          # Benchmarks, high-scale optimizations & 100k RPS production blueprint
+├── deploy/             # Production Caddyfile, systemd unit, env template, backup & IAP deploy scripts
 ├── go.mod / go.sum
 ├── main.go             # Go ServeMux router, CORS middleware, /health, RestoreActiveRoomsFromDB, HTTP server
 ├── main_test.go        # Auth/OTP, RBAC, pause/resume, grading, question bank, recovery & race tests
@@ -84,7 +88,7 @@ backend/
 | `MEDIA_UPLOAD_DIR` | `uploads` | Directory storing uploaded image/SVG/video/audio/PDF assets |
 | `MAX_UPLOAD_MB` | `25` | Maximum media upload size in MiB |
 | `DOMAIN`, `PORT` | `0.0.0.0`, `8080` | Server bind host/port |
-| `CORS_ALLOWED_ORIGINS` | `*` | Comma-separated allowed origins (or `*`) |
+| `CORS_ALLOWED_ORIGINS` | `*` | Comma-separated allowed origins, wildcard subdomains (`https://*.vercel.app`), or `*` |
 
 ## HTTP API Overview
 
@@ -102,6 +106,10 @@ backend/
 
 - **Client -> Server:** `get_clients` (host), `remove_clients` (host kick), `host_announcement` (host live broadcast), `answer` (student per-question submission; rejected with `QUIZ_PAUSED` or `ALREADY_SUBMITTED`), `submit_quiz` (student early submission), `integrity_event` (tab-switch telemetry), `exit_event`
 - **Server -> Client:** `room_joined` (includes `is_host`, pause state, `pacing_mode`, `submitted`, and `saved_answers`), `students_update` (includes `submitted_ids`, `violations`, `answered_matrix`), `start_quiz_event`, `pause_quiz_event`, `resume_quiz_event`, `timer_extended`, `question_changed`, `host_announcement`, `integrity_alert`, `student_submitted`, `submission_confirmed`, `answer_ack`, `answer_update` (broadcast to hosts), `remove_client`, `end_quiz_event`, `error` (`QUIZ_PAUSED`, `ALREADY_SUBMITTED`)
+
+## Production Deployment
+
+See [DEPLOY.md](DEPLOY.md) for the complete **$0/month** production runbook deploying `Quizzer-Frontend` on **Vercel** and `Quizzer-Backend` on **GCP Always Free (`e2-micro` IPv6 + Cloudflare Free + Caddy + systemd + Always Free GCS backups)**, plus Docker container instructions.
 
 ## Running Tests
 

@@ -1,0 +1,48 @@
+# Caddy configuration for Quizzer-Backend on GCP Always Free e2-micro
+#
+# Set API_DOMAIN in /etc/default/caddy or a systemd drop-in:
+#   Environment=API_DOMAIN=api.yourdomain.com
+#
+# Option 1 (Recommended, $0/mo): Cloudflare Free Proxy + Origin Certificate (SSL mode: Full (Strict))
+#   Place your Cloudflare Origin Certificate and Private Key at:
+#     /etc/caddy/certs/origin.pem (0644, owned by root:caddy)
+#     /etc/caddy/certs/origin.key (0640, owned by root:caddy)
+#
+# Option 2 (Fallback, ~$3.65/mo External IPv4 + sslip.io or unproxied DNS):
+#   Remove or comment out the `tls /etc/caddy/certs/origin.pem ...` line below so Caddy
+#   automatically provisions and renews a free Let's Encrypt certificate.
+
+{
+	# Disable admin API on loopback if not needed, or keep default localhost:2019
+	servers {
+		timeouts {
+			read_header 10s
+			idle 120s
+		}
+	}
+}
+
+{$API_DOMAIN} {
+	# Cloudflare Origin Certificate (comment out for automatic Let's Encrypt in Option 2)
+	tls /etc/caddy/certs/origin.pem /etc/caddy/certs/origin.key
+
+	# Match backend MAX_UPLOAD_MB=25 with multipart overhead headroom
+	request_body {
+		max_size 30MB
+	}
+
+	encode zstd gzip
+
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+
+	# Reverse proxy HTTP REST API, media Range requests, and native WebSockets (/ws)
+	reverse_proxy 127.0.0.1:8080 {
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+		header_up X-Real-IP {header.CF-Connecting-IP}
+	}
+}

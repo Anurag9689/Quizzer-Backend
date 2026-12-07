@@ -1,0 +1,31 @@
+[Unit]
+Description=Quizzer Go Backend (HTTP + WebSocket Server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=quizzer
+Group=quizzer
+WorkingDirectory=/var/lib/quizzer
+EnvironmentFile=/etc/quizzer/backend.env
+Environment=GOMEMLIMIT=700MiB
+ExecStart=/opt/quizzer/quizzer-backend
+Restart=always
+RestartSec=2
+TimeoutStopSec=15
+LimitNOFILE=65535
+
+# Basic systemd sandboxing
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/quizzer
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=quizzer-backend
+
+[Install]
+WantedBy=multi-user.target

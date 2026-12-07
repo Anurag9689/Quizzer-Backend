@@ -1455,3 +1455,65 @@ func TestHighConcurrencyRoomAndCacheRace(t *testing.T) {
 		t.Fatalf("expected %d graded participants, got %+v", numStudents, resBody["total_participants"])
 	}
 }
+
+func TestCORSWildcardAndExactOrigins(t *testing.T) {
+	t.Setenv("CORS_ALLOWED_ORIGINS", "https://quizzer.example.com/, https://*.vercel.app, https://*.example.com")
+	handler := NewRouter()
+
+	allowedCases := []struct {
+		method string
+		origin string
+		want   int
+	}{
+		{http.MethodGet, "https://quizzer.example.com", http.StatusOK},
+		{http.MethodGet, "https://quizzer-git-main-demo.vercel.app", http.StatusOK},
+		{http.MethodGet, "https://pr-42.quizzer.vercel.app", http.StatusOK},
+		{http.MethodGet, "https://app.example.com", http.StatusOK},
+		{http.MethodOptions, "https://preview-123.vercel.app", http.StatusNoContent},
+	}
+
+	for _, tc := range allowedCases {
+		req := httptest.NewRequest(tc.method, "/health", nil)
+		req.Header.Set("Origin", tc.origin)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != tc.want {
+			t.Fatalf("%s origin %q: expected status %d, got %d", tc.method, tc.origin, tc.want, rec.Code)
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != tc.origin {
+			t.Fatalf("%s origin %q: expected Access-Control-Allow-Origin=%q, got %q", tc.method, tc.origin, tc.origin, got)
+		}
+		if !strings.Contains(rec.Header().Get("Vary"), "Origin") {
+			t.Fatalf("%s origin %q: expected Vary: Origin header, got %q", tc.method, tc.origin, rec.Header().Get("Vary"))
+		}
+	}
+
+	rejectedOrigins := []string{
+		"https://evil.com",
+		"https://evilvercel.app",
+		"https://evil.com/.vercel.app",
+		"https://evil.com?.vercel.app",
+		"https://evil.com@.vercel.app",
+		"https://evil.com:443.vercel.app",
+		"http://preview.vercel.app",
+		"https://.vercel.app",
+		"https://..vercel.app",
+		"https://vercel.app",
+		"https://example.com",
+	}
+
+	for _, origin := range rejectedOrigins {
+		req := httptest.NewRequest(http.MethodGet, "/health", nil)
+		req.Header.Set("Origin", origin)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Fatalf("spoofed/disallowed origin %q should be rejected, but got Access-Control-Allow-Origin=%q", origin, got)
+		}
+		if !strings.Contains(rec.Header().Get("Vary"), "Origin") {
+			t.Fatalf("disallowed origin %q: expected Vary: Origin header", origin)
+		}
+	}
+}
